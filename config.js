@@ -58,6 +58,8 @@ module.exports = {
         highWaterMark: 1 << 25,
         cookiesFromBrowser: process.env.COOKIES_FROM_BROWSER || null, // 'chrome', 'firefox', 'edge', 'safari'
         cookiesFile: process.env.COOKIES_FILE || null, // './cookies.txt'
+        cookiesDir: process.env.COOKIES_DIR || './cookies', // Optional folder with multiple *.txt cookie files
+        proxy: process.env.YT_PROXY || null, // Optional residential/SOCKS5 proxy (eliminates need for cookies)
     },
 
     // Sharding Settings (for bots in 1000+ servers)

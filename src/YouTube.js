@@ -17,20 +17,24 @@ class YouTube {
         const baseOptions = {
             noCheckCertificates: true,
             noWarnings: true,
-            // User-Agent header
-            addHeader: [
-                'referer:youtube.com',
-                'user-agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-            ],
             // Optimization flags
             noPlaylist: true,
             quiet: true,
             concurrentFragments: 5,
             bufferSize: '16M',
             httpChunkSize: '10M',
-            extractorArgs: 'youtube:player_client=ios,android,mweb,web',
             ...extraOptions
         };
+
+        // Optional extractor args override from env (otherwise let yt-dlp + bgutil PO Token plugin choose optimal clients)
+        if (!baseOptions.extractorArgs && process.env.YT_EXTRACTOR_ARGS) {
+            baseOptions.extractorArgs = process.env.YT_EXTRACTOR_ARGS;
+        }
+
+        // Optional proxy (e.g. residential/SOCKS5 proxy to avoid datacenter IP bot checks completely)
+        if (config.ytdl.proxy) {
+            baseOptions.proxy = config.ytdl.proxy;
+        }
 
         // Browser cookie mode (no file needed)
         if (config.ytdl.cookiesFromBrowser) {
@@ -40,45 +44,74 @@ class YouTube {
         return baseOptions;
     }
 
+    static _isAuthOrBotError(err) {
+        const msg = `${err?.stderr || ''} ${err?.message || ''}`;
+        return /Sign in to confirm|cookies are no longer valid|LOGIN_REQUIRED|confirm you.?re not a bot/i.test(msg);
+    }
+
     /**
      * Run a yt-dlp call with an isolated cookie copy.
-     * The copy is cleaned up automatically after the call completes.
+     * Supports automatic rotation across cookie pool and cookie-less fallback with PO Token.
      */
     static async runYtDlp(urlOrQuery, extraOptions = {}) {
-        const opts = this.getYtDlpOptions(extraOptions);
-        const cookieCopy = CookieManager.createIsolatedCopy();
-        if (cookieCopy) {
-            opts.cookies = cookieCopy;
+        // If a proxy is configured and no cookies are needed, try without cookies first
+        const allCookies = CookieManager.getAllCookiePaths();
+        const triedPaths = new Set();
+        const maxCookieAttempts = Math.min(allCookies.length, 3);
+        let lastErr = null;
+
+        for (let attempt = 0; attempt < maxCookieAttempts; attempt++) {
+            const opts = this.getYtDlpOptions(extraOptions);
+            const cookieHandle = CookieManager.createIsolatedCopy(triedPaths);
+            if (!cookieHandle) break;
+
+            triedPaths.add(cookieHandle.sourcePath);
+            opts.cookies = cookieHandle.copyPath;
+
+            try {
+                const result = await youtubedl(urlOrQuery, opts);
+                CookieManager.releaseCopy(cookieHandle, true);
+                return result;
+            } catch (err) {
+                lastErr = err;
+                const authErr = this._isAuthOrBotError(err);
+                // Do not sync back corrupted/rejected cookies
+                CookieManager.releaseCopy(cookieHandle, !authErr);
+                if (authErr) {
+                    CookieManager.markUnhealthy(cookieHandle.sourcePath);
+                    continue; // Try next cookie file in pool, or fall back to cookie-less below
+                }
+                throw err;
+            }
         }
+
+        // Fallback: try cookie-less (works for many videos with bgutil PO Token or when proxy is set)
         try {
-            const result = await youtubedl(urlOrQuery, opts);
-            CookieManager.releaseCopy(cookieCopy);
-            return result;
-        } catch (err) {
-            CookieManager.releaseCopy(cookieCopy);
-            throw err;
+            const opts = this.getYtDlpOptions(extraOptions);
+            return await youtubedl(urlOrQuery, opts);
+        } catch (fallbackErr) {
+            throw lastErr || fallbackErr;
         }
     }
 
     /**
      * Run yt-dlp.exec() (for subprocess/piped streams) with an isolated cookie copy.
-     * Returns { subprocess, cookieCopy } – caller must call
-     * CookieManager.releaseCopy(cookieCopy) when the subprocess ends.
+     * Returns { subprocess, cookieCopy } – copy is cleaned up automatically when subprocess ends.
      */
     static runYtDlpExec(url, extraOptions = {}, execOpts = {}) {
         const opts = this.getYtDlpOptions(extraOptions);
-        const cookieCopy = CookieManager.createIsolatedCopy();
-        if (cookieCopy) {
-            opts.cookies = cookieCopy;
+        const cookieHandle = CookieManager.createIsolatedCopy();
+        if (cookieHandle) {
+            opts.cookies = cookieHandle.copyPath;
         }
         const subprocess = youtubedl.exec(url, opts, execOpts);
         // Auto-release the cookie copy when subprocess finishes
         subprocess.then(() => {
-            CookieManager.releaseCopy(cookieCopy);
+            CookieManager.releaseCopy(cookieHandle, true);
         }).catch(() => {
-            CookieManager.releaseCopy(cookieCopy);
+            CookieManager.releaseCopy(cookieHandle, false);
         });
-        return { subprocess, cookieCopy };
+        return { subprocess, cookieCopy: cookieHandle };
     }
 
     static getCookieHeader() {
@@ -116,21 +149,16 @@ class YouTube {
         }
     }
 
-    static async scrapeSearch(query, limit = 1, guildId = null, useCookies = true) {
+    static async scrapeSearch(query, limit = 1, guildId = null) {
         try {
             const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&sp=EgIQAQ%253D%253D`;
             
+            // Never send account cookies on public HTML search scraping —
+            // doing so without browser session rotation causes Google to revoke cookies!
             const headers = {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
                 'Accept-Language': 'en-US,en;q=0.9'
             };
-
-            if (useCookies) {
-                const cookieHeader = this.getCookieHeader();
-                if (cookieHeader) {
-                    headers['Cookie'] = cookieHeader;
-                }
-            }
 
             const response = await axios.get(url, {
                 headers,
@@ -142,10 +170,6 @@ class YouTube {
             const match = html.match(regex);
 
             if (!match) {
-                if (useCookies) {
-                    // Retry without cookies if cookies caused a challenge
-                    return await this.scrapeSearch(query, limit, guildId, false);
-                }
                 return [];
             }
 
@@ -153,9 +177,6 @@ class YouTube {
             const contents = data.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents?.[0]?.itemSectionRenderer?.contents;
 
             if (!contents || contents.length === 0) {
-                if (useCookies) {
-                    return await this.scrapeSearch(query, limit, guildId, false);
-                }
                 return [];
             }
 
@@ -204,10 +225,6 @@ class YouTube {
 
             return tracks;
         } catch (error) {
-            if (useCookies) {
-                // Retry without cookies on network/header error
-                return await this.scrapeSearch(query, limit, guildId, false);
-            }
             console.error('High-speed YouTube search scraper error:', error.message);
             return [];
         }
