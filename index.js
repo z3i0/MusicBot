@@ -58,12 +58,15 @@ process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
     return;
   }
 
-  console.log(chalk.blue(`Found ${bots.length} active bot(s). Launching sequentially in-memory...`));
+  console.log(chalk.blue(`Found ${bots.length} active bot(s). Launching in staggered batches...`));
 
-  for (const botRow of bots) {
-    await startBot(botRow);
-    // Stagger logins by 400ms to avoid Discord gateway rate limits
-    await new Promise((resolve) => setTimeout(resolve, 400));
+  const BATCH_SIZE = 4;
+  for (let i = 0; i < bots.length; i += BATCH_SIZE) {
+    const batch = bots.slice(i, i + BATCH_SIZE);
+    await Promise.all(batch.map((botRow) => startBot(botRow)));
+    if (i + BATCH_SIZE < bots.length) {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
   }
 
   console.log(chalk.green.bold(`✅ All active bots initialized. Running: ${activeClients.size}/${bots.length}`));

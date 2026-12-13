@@ -883,7 +883,7 @@ class MusicPlayer {
                 // Get stream normally
                 switch (this.currentTrack.platform) {
                     case 'youtube':
-                        streamInfo = await YouTube.getStream(streamUrl, this.guild.id, resumeFromSeconds, true);
+                        streamInfo = await YouTube.getStream(streamUrl, this.guild.id, resumeFromSeconds, false);
                         break;
 
                     case 'spotify':
@@ -916,7 +916,7 @@ class MusicPlayer {
                             streamUrl = ytTrack.url;
                             this.currentTrack.youtubeUrl = streamUrl;
                             this.currentTrack.youtubeTitle = ytTrack.title; // Store YouTube title
-                            streamInfo = await YouTube.getStream(streamUrl, this.guild.id, resumeFromSeconds, true);
+                            streamInfo = await YouTube.getStream(streamUrl, this.guild.id, resumeFromSeconds, false);
                         } else {
                             const errorMsg = await LanguageManager.getTranslation(this.guild.id, 'musicplayer.youtube_not_found_spotify').replace('{title}', this.currentTrack.title);
                             throw new Error(errorMsg);
@@ -996,19 +996,22 @@ class MusicPlayer {
                 // Store track reference for background download (currentTrack might change)
                 const trackToDownload = this.currentTrack;
 
-                // Download in background
-                this.downloadTrack(trackToDownload, streamUrl_final, streamInfo)
-                    .then(file => {
-                        // Only update if we're still on the same track
-                        if (this.currentTrack && this.currentTrack.url === trackToDownload.url) {
-                            this.currentDownloadedFile = file;
-                        }
-                    })
-                    .catch(err => {
-                        if (err && err.message) {
-                            console.error(`⚠️ Background download failed: ${err.message}`);
-                        }
-                    });
+                // Only download in background when loop or audio filter is active
+                // (avoids spawning an extra yt-dlp + FFmpeg process on every normal song)
+                if (this.loop || this.currentFilter) {
+                    this.downloadTrack(trackToDownload, streamUrl_final, streamInfo)
+                        .then(file => {
+                            // Only update if we're still on the same track
+                            if (this.currentTrack && this.currentTrack.url === trackToDownload.url) {
+                                this.currentDownloadedFile = file;
+                            }
+                        })
+                        .catch(err => {
+                            if (err && err.message) {
+                                console.error(`⚠️ Background download failed: ${err.message}`);
+                            }
+                        });
+                }
 
                 // Create FFmpeg process for streaming
                 const seekArgs = resumeFromMs > 0
@@ -1019,10 +1022,18 @@ class MusicPlayer {
                 let isPipedStream = false;
 
                 if (typeof streamUrl_final === 'string' && (streamUrl_final.startsWith('http://') || streamUrl_final.startsWith('https://'))) {
+                    const headerArgs = [];
+                    if (streamInfo && streamInfo.httpHeaders && typeof streamInfo.httpHeaders === 'object') {
+                        const ua = streamInfo.httpHeaders['User-Agent'] || streamInfo.httpHeaders['user-agent'];
+                        if (ua) {
+                            headerArgs.push('-user_agent', ua);
+                        }
+                    }
                     ffmpegArgs = [
                         '-reconnect', '1',
                         '-reconnect_streamed', '1',
                         '-reconnect_delay_max', '5',
+                        ...headerArgs,
                         ...seekArgs,
                         '-analyzeduration', '0',
                         '-loglevel', '0',

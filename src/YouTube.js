@@ -6,10 +6,31 @@ const fs = require('fs');
 const path = require('path');
 const CookieManager = require('./CookieManager');
 
-// In-memory cache for search results to improve speed
+// Bounded in-memory caches for search & info results (prevents unbounded RAM growth)
 const searchCache = new Map();
 const infoCache = new Map();
-const CACHE_TTL = 30 * 60 * 1000; // 30 minutes
+const CACHE_TTL = 20 * 60 * 1000; // 20 minutes
+const MAX_CACHE_ENTRIES = 150;
+
+function setBoundedCache(cache, key, data) {
+    if (cache.has(key)) cache.delete(key);
+    cache.set(key, { data, timestamp: Date.now() });
+    if (cache.size > MAX_CACHE_ENTRIES) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) cache.delete(oldestKey);
+    }
+}
+
+// Periodically evict expired entries so idle bots stay lean in RAM
+setInterval(() => {
+    const now = Date.now();
+    for (const [k, v] of searchCache) {
+        if (now - v.timestamp >= CACHE_TTL) searchCache.delete(k);
+    }
+    for (const [k, v] of infoCache) {
+        if (now - v.timestamp >= CACHE_TTL) infoCache.delete(k);
+    }
+}, 10 * 60 * 1000).unref();
 
 class YouTube {
     // Build base yt-dlp options (without cookies – those are added per-invocation)
@@ -252,10 +273,7 @@ class YouTube {
             try {
                 const tracks = await this.scrapeSearch(query, limit, guildId);
                 if (tracks && tracks.length > 0) {
-                    searchCache.set(cacheKey, {
-                        data: tracks,
-                        timestamp: Date.now()
-                    });
+                    setBoundedCache(searchCache, cacheKey, tracks);
                     return tracks;
                 }
             } catch (scrapeError) {
@@ -330,10 +348,7 @@ class YouTube {
 
             // Save to cache
             if (tracks.length > 0) {
-                searchCache.set(cacheKey, {
-                    data: tracks,
-                    timestamp: Date.now()
-                });
+                setBoundedCache(searchCache, cacheKey, tracks);
             }
 
             return tracks;
@@ -391,8 +406,7 @@ class YouTube {
                     id: info.id || videoId,
                     views: info.view_count,
                     uploadDate: info.upload_date,
-                    description: info.description,
-                    formats: info.formats,
+                    description: info.description ? String(info.description).slice(0, 300) : '',
                     streamInfo: info.url ? {
                         url: info.url,
                         type: info.acodec && info.acodec.includes('opus') ? 'opus' : 'arbitrary',
@@ -403,7 +417,7 @@ class YouTube {
                     } : null
                 };
 
-                infoCache.set(url, { data: track, timestamp: Date.now() });
+                setBoundedCache(infoCache, url, track);
                 return track;
             }
 
@@ -412,7 +426,7 @@ class YouTube {
                 const scrapeResults = await this.scrapeSearch(videoId, 1, guildId);
                 const found = scrapeResults.find(t => t.id === videoId) || scrapeResults[0];
                 if (found) {
-                    infoCache.set(url, { data: found, timestamp: Date.now() });
+                    setBoundedCache(infoCache, url, found);
                     return found;
                 }
 

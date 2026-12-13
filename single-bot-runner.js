@@ -15,6 +15,58 @@ const path = require("path");
 const fs = require("fs");
 const chalk = require("chalk");
 const { joinVoiceChannel, VoiceConnectionStatus } = require("@discordjs/voice");
+const MusicEmbedManager = require("./src/MusicEmbedManager");
+
+// Shared module-level caches so 18+ bots don't duplicate disk I/O or command Maps in RAM
+let cachedEventHandlers = null;
+let sharedCommands = null;
+let sharedAliases = null;
+let audioCacheCleanedOnStartup = false;
+
+function getSharedHandlers() {
+  if (cachedEventHandlers && sharedCommands && sharedAliases) {
+    return { events: cachedEventHandlers, commands: sharedCommands, aliases: sharedAliases };
+  }
+
+  cachedEventHandlers = [];
+  const eventsPath = path.join(__dirname, "events");
+  if (!fs.existsSync(eventsPath)) {
+    fs.mkdirSync(eventsPath, { recursive: true });
+  }
+  try {
+    const eventFiles = fs.readdirSync(eventsPath).filter((file) => file.endsWith(".js"));
+    for (const file of eventFiles) {
+      cachedEventHandlers.push(require(path.join(eventsPath, file)));
+    }
+    console.log(chalk.green(`✓ Loaded ${cachedEventHandlers.length} shared event handlers.`));
+  } catch (error) {
+    console.log(chalk.yellow("⚠ No events directory found, using default events."));
+  }
+
+  sharedCommands = new Collection();
+  sharedAliases = new Map();
+  const prefixCommandsPath = path.join(__dirname, "commands/custom");
+  try {
+    if (fs.existsSync(prefixCommandsPath)) {
+      const files = fs.readdirSync(prefixCommandsPath).filter((file) => file.endsWith(".js"));
+      for (const file of files) {
+        const command = require(path.join(prefixCommandsPath, file));
+        if (!command.name) continue;
+        sharedCommands.set(command.name.toLowerCase(), command);
+        if (command.aliases && Array.isArray(command.aliases)) {
+          for (const alias of command.aliases) {
+            sharedAliases.set(alias.toLowerCase(), command);
+          }
+        }
+      }
+      console.log(chalk.green(`✓ Loaded ${sharedCommands.size} shared prefix commands.`));
+    }
+  } catch (error) {
+    console.log(chalk.red("❌ Error loading commands handlers:"), error);
+  }
+
+  return { events: cachedEventHandlers, commands: sharedCommands, aliases: sharedAliases };
+}
 
 // Helper to clean up and sanitize error logs, especially for ChildProcessError
 function cleanErrorReason(reason) {
@@ -90,23 +142,26 @@ module.exports = async function runSingleBot(botRow) {
       AutoModerationRuleManager: 0,
       ApplicationCommandManager: 0,
       GuildMemberManager: {
-        maxSize: 50,
+        maxSize: 10,
         keepOverLimit: (member) => member.id === client.user?.id,
       },
-      UserManager: 50,
+      UserManager: {
+        maxSize: 10,
+        keepOverLimit: (user) => user.id === client.user?.id,
+      },
     }),
     sweepers: {
       ...Options.defaultSweeperSettings,
       messages: {
-        interval: 180, // Sweep messages every 3 minutes
-        lifetime: 30,  // Discard older than 30s
+        interval: 120, // Sweep messages every 2 minutes
+        lifetime: 15,  // Discard older than 15s
       },
       users: {
-        interval: 600, // Sweep users every 10 min
+        interval: 300, // Sweep users every 5 min
         filter: () => (user) => user.id !== client.user?.id,
       },
       guildMembers: {
-        interval: 600,
+        interval: 300,
         filter: () => (member) => member.id !== client.user?.id,
       },
     },
@@ -278,10 +333,11 @@ module.exports = async function runSingleBot(botRow) {
   }
 
   client.restoreSessions = async () => {
-    console.log(chalk.cyan("🔄 Starting session restore..."));
     await restoreSavedPlayers(client);
-    await cleanupAudioCache();
-    console.log(chalk.green("✅ Session restore complete"));
+    if (!audioCacheCleanedOnStartup) {
+      audioCacheCleanedOnStartup = true;
+      await cleanupAudioCache();
+    }
   };
 
   // attach DB configs
@@ -294,72 +350,25 @@ module.exports = async function runSingleBot(botRow) {
     channelsArr.map((c) => String(c.channel_id))
   );
 
-  client.commands = new Collection();
-  client.aliases = new Map();
+  const { events: sharedEvents, commands, aliases } = getSharedHandlers();
+  client.commands = commands;
+  client.prefixCommands = commands;
+  client.aliases = aliases;
   client.players = new Collection();
-  const MusicEmbedManager = require("./src/MusicEmbedManager");
   client.musicEmbedManager = new MusicEmbedManager(client);
 
-  const prefixCommandsPath = path.join(__dirname, "commands/custom");
-
-  // Load event handlers & prefix commands
-  const loadEvents = () => {
-    const eventsPath = path.join(__dirname, "events");
-    if (!fs.existsSync(eventsPath)) {
-      fs.mkdirSync(eventsPath, { recursive: true });
+  // Attach shared event handlers
+  for (const event of sharedEvents) {
+    if (event.once) {
+      client.once(event.name, (...args) => event.execute(...args));
+    } else {
+      client.on(event.name, (...args) => event.execute(...args));
     }
+  }
 
-    try {
-      const eventFiles = fs
-        .readdirSync(eventsPath)
-        .filter((file) => file.endsWith(".js"));
-
-      for (const file of eventFiles) {
-        const filePath = path.join(eventsPath, file);
-        const event = require(filePath);
-
-        if (event.once) {
-          client.once(event.name, (...args) => event.execute(...args));
-        } else {
-          client.on(event.name, (...args) => event.execute(...args));
-        }
-      }
-      console.log(chalk.green("✓ All event handlers loaded."));
-    } catch (error) {
-      console.log(
-        chalk.yellow("⚠ No events directory found, using default events.")
-      );
-    }
-
-    try {
-      if (fs.existsSync(prefixCommandsPath)) {
-        const files = fs
-          .readdirSync(prefixCommandsPath)
-          .filter((file) => file.endsWith(".js"));
-
-        for (const file of files) {
-          const command = require(path.join(prefixCommandsPath, file));
-          if (!command.name) continue;
-          client.commands.set(command.name.toLowerCase(), command);
-
-          if (command.aliases && Array.isArray(command.aliases)) {
-            for (const alias of command.aliases) {
-              client.aliases.set(alias.toLowerCase(), command);
-            }
-          }
-          console.log(
-            `✅ Loaded prefix command: ${command.name}${command.aliases ? ` (aliases: ${command.aliases.join(", ")})` : ""
-            }`
-          );
-        }
-        client.prefixCommands = client.commands;
-      }
-    } catch (error) {
-      console.log(chalk.red("❌ Error loading commands handlers:"), error);
-    }
-  };
-
-  loadEvents();
+  // Pre-compile volume shorthand regex once per bot instead of per message
+  const prefixEscaped = (client.prefix || "-").replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const volumeShorthandRegex = new RegExp(`^(${prefixEscaped})?v([+-]?\\d+)$`, 'i');
 
   // Handle prefix and alias messages
   client.on("messageCreate", async (message) => {
@@ -373,10 +382,10 @@ module.exports = async function runSingleBot(botRow) {
       return;
 
     let content = message.content.trim();
+    if (!content) return;
 
     // shorthand volume: v10 -> v 10, v+10 -> v +10
-    const prefixEscaped = (client.prefix || "-").replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const vMatch = content.match(new RegExp(`^(${prefixEscaped})?v([+-]?\\d+)$`, 'i'));
+    const vMatch = content.match(volumeShorthandRegex);
     if (vMatch) {
       content = (vMatch[1] || "") + "v " + vMatch[2];
     }
