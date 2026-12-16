@@ -129,6 +129,8 @@ class MusicEmbedManager {
     }
 
     async createNewMusicEmbed(player, track, member, interaction) {
+        const hadLyricsBeforeSend = Boolean(player.hasLyrics && player.hasLyrics());
+        const hadSyncedBeforeSend = Boolean(player.currentLyrics?.parsed);
         const components = await this.buildNowPlayingComponents(player, track, member.guild.id);
         const buttons = await this.createControlButtons(player);
         const payload = {
@@ -142,7 +144,7 @@ class MusicEmbedManager {
                 if (interaction.deferred || interaction.replied) {
                     message = await interaction.editReply(payload);
                 } else {
-                    message = await interaction.reply(payload);
+                    message = await interaction.reply({ ...payload, fetchReply: true });
                 }
             } catch (err) {
                 if (player.textChannel) {
@@ -161,8 +163,20 @@ class MusicEmbedManager {
             message = await player.textChannel.send(payload).catch(() => null);
         }
 
+        if (message && typeof message.edit !== 'function' && typeof message.fetch === 'function') {
+            message = await message.fetch().catch(() => message);
+        }
+
         player.nowPlayingMessage = message;
         player.requesterId = member.id;
+
+        // If lyrics finished loading while the embed was being sent, update buttons immediately
+        const hasLyricsNow = Boolean(player.hasLyrics && player.hasLyrics());
+        const hasSyncedNow = Boolean(player.currentLyrics?.parsed);
+        if ((hasLyricsNow && !hadLyricsBeforeSend) || (hasSyncedNow && !hadSyncedBeforeSend)) {
+            await this.updateNowPlayingEmbed(player);
+        }
+
         return { success: true, message: 'Now playing', isNewEmbed: true };
     }
 
@@ -321,6 +335,7 @@ class MusicEmbedManager {
                 components: [...components, ...buttons]
             });
         } catch (error) {
+            console.log('⚠️ Error updating now playing embed:', error?.message || error);
             console.error('Error updating now playing embed:', error);
         }
     }

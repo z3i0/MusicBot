@@ -27,6 +27,15 @@ try {
 } catch (e) {
     // Keep ffmpeg-static
 }
+// prism-media ignores `options.command` and prefers ffmpeg-static (which segfaults on HTTPS DNS on glibc 2.39).
+// Force prism-media's cached FFmpeg command to use the resolved system ffmpeg binary.
+if (ffmpegPath) {
+    process.env.FFMPEG_PATH = ffmpegPath;
+    try {
+        const prismFfmpegInfo = prism.FFmpeg.getInfo();
+        prismFfmpegInfo.command = ffmpegPath;
+    } catch (_) {}
+}
 const { promisify } = require('util');
 const chalk = require('chalk');
 const { pipeline, Readable } = require('stream');
@@ -1181,6 +1190,10 @@ class MusicPlayer {
             this.startStateSync();
             await this.persistState(resumeFromMs > 0 ? 'resume-playback' : 'play');
 
+            // Reset previous track's lyrics before fetching for current track
+            this.currentLyrics = null;
+            this.currentLyricLine = null;
+
             // Fetch and start lyrics system
             this.fetchAndStartLyrics().then(() => {
                 if (this.hasLyrics() && this.currentLyrics.parsed) {
@@ -2278,6 +2291,10 @@ class MusicPlayer {
                 } else {
                     this.nowPlayingMessage = await this.textChannel.send(payload);
                 }
+
+                if (this.hasLyrics()) {
+                    await embedManager.updateNowPlayingEmbed(this);
+                }
             } catch (error) {
                 console.error('❌ Failed to rebuild now playing embed during restore:', error?.message || error);
             }
@@ -2360,20 +2377,35 @@ class MusicPlayer {
     async fetchAndStartLyrics() {
         try {
             if (!this.currentTrack) return;
+            const targetTrack = this.currentTrack;
 
-            // Fetch lyrics in background (no sync, button-only display)
-            this.currentLyrics = await LyricsManager.fetchLyrics(this.currentTrack);
+            // Fetch lyrics in background
+            const lyrics = await LyricsManager.fetchLyrics(targetTrack);
 
-            if (this.currentLyrics && this.currentLyrics.plain) {
-                const sourceLabel = this.currentLyrics.source ? ` via ${this.currentLyrics.source}` : '';
-                // Update now playing embed to enable lyrics button
+            // Guard against track changing while lyrics were being fetched
+            if (!this.currentTrack || this.currentTrack.url !== targetTrack.url) {
+                return;
+            }
+
+            this.currentLyrics = lyrics;
+
+            if (this.currentLyrics && (this.currentLyrics.plain || this.currentLyrics.synced)) {
                 const embedManager = this.guild.client.musicEmbedManager;
+                // Wait briefly if nowPlayingMessage is still being sent by Discord API
+                if (embedManager && !this.nowPlayingMessage) {
+                    for (let i = 0; i < 12 && !this.nowPlayingMessage; i++) {
+                        await new Promise(r => setTimeout(r, 250));
+                    }
+                }
                 if (embedManager && this.nowPlayingMessage) {
                     try {
                         await embedManager.updateNowPlayingEmbed(this);
+                        console.log(`🎤 Updated Now Playing buttons with lyrics (synced=${Boolean(this.currentLyrics.parsed)}, lines=${this.currentLyrics.parsed?.length || 0})`);
                     } catch (error) {
-                        // Ignore update errors
+                        console.log(`⚠️ Failed to update embed with lyrics: ${error?.message || error}`);
                     }
+                } else {
+                    console.log(`⚠️ Lyrics ready but skipped embed update (embedManager=${Boolean(embedManager)}, nowPlayingMessage=${Boolean(this.nowPlayingMessage)})`);
                 }
             }
         } catch (error) {
