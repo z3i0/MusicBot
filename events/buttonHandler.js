@@ -40,6 +40,11 @@ module.exports = {
       return await languageCommand.handleLanguageButton(interaction);
     }
 
+    // Autoplay genre select menu is handled by modalHandler.js
+    if (interaction.customId.startsWith("autoplay_genre:")) {
+      return;
+    }
+
     // Help refresh button (doesn't require voice channel)
     if (interaction.customId === "help_refresh") {
       return await this.handleHelpRefresh(interaction);
@@ -787,10 +792,12 @@ module.exports = {
     // If autoplay is already enabled, turn it off
     if (player.autoplay) {
       player.autoplay = false;
+      player.scheduleStatePersist?.("autoplay-off", 200);
 
+      const autoplayIcon = interaction.client.emojiManager?.get("autoplay") || "♾️";
       const embed = new EmbedBuilder()
         .setTitle(
-          "🎲 " +
+          `${autoplayIcon} ` +
           (await LanguageManager.getTranslation(
             interaction.guild?.id,
             "buttonhandler.autoplay_disabled"
@@ -965,9 +972,10 @@ module.exports = {
 
     const row = new ActionRowBuilder().addComponents(select);
 
+    const autoplayIcon = interaction.client.emojiManager?.get("autoplay") || "♾️";
     const embed = new EmbedBuilder()
       .setTitle(
-        "🎲 " +
+        `${autoplayIcon} ` +
         (await LanguageManager.getTranslation(
           interaction.guild?.id,
           "buttonhandler.autoplay_select_title"

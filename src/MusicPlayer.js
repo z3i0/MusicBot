@@ -1806,8 +1806,10 @@ class MusicPlayer {
 
             if (this.autoplay) {
                 this.currentTrackRetries = 0;
-                await this.handleAutoplay();
-                return;
+                const autoplayStarted = await this.handleAutoplay();
+                if (autoplayStarted) {
+                    return;
+                }
             }
 
             this.currentDownloadedFile = null;
@@ -1843,70 +1845,68 @@ class MusicPlayer {
     }
 
     async handleAutoplay() {
-        if (!this.autoplay || typeof this.autoplay !== 'string') return;
+        if (!this.autoplay || typeof this.autoplay !== 'string') return false;
 
         try {
             // Genre-specific search keywords
             const genreKeywords = {
-                pop: ['pop music 2024', 'top pop songs', 'pop hits official', 'best pop music'],
-                rock: ['rock music official', 'rock songs 2024', 'classic rock hits', 'best rock music'],
-                hiphop: ['hip hop music', 'rap songs official', 'hip hop 2024', 'best rap music'],
+                pop: ['pop music hits', 'top pop songs', 'pop hits official', 'best pop music'],
+                rock: ['rock music official', 'rock songs hits', 'classic rock hits', 'best rock music'],
+                hiphop: ['hip hop music', 'rap songs official', 'hip hop hits', 'best rap music'],
                 electronic: ['edm music', 'electronic dance music', 'house music official', 'best edm'],
                 jazz: ['jazz music', 'jazz standards', 'smooth jazz official', 'best jazz'],
                 classical: ['classical music', 'classical piano', 'orchestra music', 'best classical'],
-                metal: ['metal music official', 'heavy metal songs', 'metal 2024', 'best metal'],
-                country: ['country music official', 'country songs 2024', 'best country music'],
-                rnb: ['r&b music official', 'rnb songs 2024', 'soul music', 'best rnb'],
-                indie: ['indie music official', 'indie songs 2024', 'alternative music', 'best indie'],
-                latin: ['latin music official', 'reggaeton 2024', 'latin hits', 'best latin music'],
-                kpop: ['kpop official mv', 'kpop songs 2024', 'korean music official', 'best kpop'],
-                anime: ['anime opening official', 'anime songs official', 'anime music 2024', 'best anime op'],
-                lofi: ['lofi hip hop music', 'lofi beats official', 'chill lofi music', 'best lofi'],
+                metal: ['metal music official', 'heavy metal songs', 'metal hits', 'best metal'],
+                country: ['country music official', 'country songs hits', 'best country music'],
+                rnb: ['r&b music official', 'rnb songs hits', 'soul music', 'best rnb'],
+                indie: ['indie music official', 'indie songs hits', 'alternative music', 'best indie'],
+                latin: ['latin music official', 'reggaeton hits', 'latin hits', 'best latin music'],
+                kpop: ['kpop hits', 'kpop songs', 'korean pop music', 'best kpop'],
+                anime: ['anime opening official', 'anime songs', 'anime music hits', 'best anime op'],
+                lofi: ['lofi hip hop music', 'lofi beats', 'chill lofi music', 'best lofi'],
                 blues: ['blues music official', 'blues songs', 'blues guitar music', 'best blues'],
-                reggae: ['reggae music official', 'reggae songs 2024', 'best reggae music'],
+                reggae: ['reggae music official', 'reggae songs', 'best reggae music'],
                 disco: ['disco music official', 'disco hits', 'best disco music'],
-                punk: ['punk rock official', 'punk music 2024', 'pop punk songs', 'best punk'],
-                ambient: ['ambient music official', 'ambient soundscape', 'atmospheric music', 'best ambient'],
-                random: ['music official video', 'top songs 2024', 'music video official', 'best music']
+                punk: ['punk rock official', 'punk music hits', 'pop punk songs', 'best punk'],
+                ambient: ['ambient music', 'ambient soundscape', 'atmospheric music', 'best ambient'],
+                random: ['top hits songs', 'popular music', 'trending songs', 'best music hits']
             };
 
             const keywords = genreKeywords[this.autoplay] || genreKeywords.random;
             const randomKeyword = keywords[Math.floor(Math.random() * keywords.length)];
 
-            // Search YouTube for random track
+            // Search YouTube Music / YouTube for random track
             const YouTube = require('./YouTube');
             const results = await YouTube.search(randomKeyword, 15, this.guild.id);
 
             if (!results || results.length === 0) {
-                return;
+                return false;
             }
 
-            // Filter out non-music content
-            const filteredResults = results.filter(track => {
-                // Skip if duration is missing
-                if (!track.duration) return false;
+            // Build set of recently played URLs/IDs to avoid repeating tracks
+            const recentUrls = new Set(
+                (this.previousTracks || []).slice(-20).map(t => t?.url).filter(Boolean)
+            );
+            if (this.currentTrack?.url) recentUrls.add(this.currentTrack.url);
 
-                // Duration limits: 30 seconds to 10 minutes (600 seconds)
-                // This filters out most tutorials, lessons, podcasts, and full movies
+            // Filter out non-music content
+            const blockedKeywords = [
+                'tutorial', 'lesson', 'course', 'learn', 'learning',
+                'podcast', 'interview', 'talk', 'speech', 'lecture',
+                'review', 'unboxing', 'reaction', 'gameplay',
+                'full movie', 'full album', 'full episode', 'documentary',
+                'how to', 'guide', 'tips', 'tricks', 'vlog',
+                'practice', 'exercise', 'workout', 'meditation',
+                'asmr', 'story', 'audiobook', 'mix |', 'compilation'
+            ];
+
+            let filteredResults = results.filter(track => {
+                if (!track || !track.url || !track.duration) return false;
                 if (track.duration < 30 || track.duration > 600) return false;
 
-                // Filter out common non-music keywords in title
                 const title = (track.title || '').toLowerCase();
-                const blockedKeywords = [
-                    'tutorial', 'lesson', 'course', 'learn', 'learning',
-                    'podcast', 'interview', 'talk', 'speech', 'lecture',
-                    'review', 'unboxing', 'reaction', 'gameplay',
-                    'full movie', 'full album', 'full episode', 'documentary',
-                    'how to', 'guide', 'tips', 'tricks', 'vlog',
-                    'practice', 'exercise', 'workout', 'meditation',
-                    'asmr', 'story', 'audiobook', 'mix |', 'compilation'
-                ];
+                if (blockedKeywords.some(keyword => title.includes(keyword))) return false;
 
-                // Check if title contains any blocked keywords
-                const hasBlockedKeyword = blockedKeywords.some(keyword => title.includes(keyword));
-                if (hasBlockedKeyword) return false;
-
-                // Filter out playlist-like content (mixes and compilations often have many emojis or brackets)
                 const emojiCount = (title.match(/[\u{1F300}-\u{1F9FF}]/gu) || []).length;
                 const bracketCount = (title.match(/[\[\]【】]/g) || []).length;
                 if (emojiCount > 3 || bracketCount > 4) return false;
@@ -1915,47 +1915,42 @@ class MusicPlayer {
             });
 
             if (filteredResults.length === 0) {
-                // Try again with a different keyword
                 const fallbackKeyword = keywords[Math.floor(Math.random() * keywords.length)];
                 const fallbackResults = await YouTube.search(fallbackKeyword, 10, this.guild.id);
-                const fallbackFiltered = (fallbackResults || []).filter(track =>
-                    track.duration >= 30 && track.duration <= 600
+                filteredResults = (fallbackResults || []).filter(track =>
+                    track && track.url && track.duration >= 30 && track.duration <= 600
                 );
 
-                if (fallbackFiltered.length === 0) {
-                    return;
+                if (filteredResults.length === 0) {
+                    return false;
                 }
-
-                filteredResults.push(...fallbackFiltered);
             }
 
-            // Pick random track from filtered results
-            const randomTrack = filteredResults[Math.floor(Math.random() * filteredResults.length)];
-            randomTrack.requestedBy = this.guild.members.me.user;
+            // Prefer tracks not recently played
+            const freshResults = filteredResults.filter(t => !recentUrls.has(t.url));
+            const pool = freshResults.length > 0 ? freshResults : filteredResults;
+
+            // Pick random track from pool
+            const randomTrack = { ...pool[Math.floor(Math.random() * pool.length)] };
+            randomTrack.requestedBy = this.guild.members.me?.user || this.guild.client.user;
             randomTrack.addedAt = Date.now();
 
-            // Add to queue
-            this.queue.push(randomTrack);
-
-            // Preload track
-            this.preloadTrack(randomTrack).catch(err => {
-                if (err && err.message) {
-                    console.error(`❌ Autoplay preload failed: ${err.message}`);
-                }
-            });
-
-            // Start playing from beginning
-            this.currentTrack = this.queue.shift();
-            await this.play(null, 0);
+            // Start playing directly (avoid racing preloadTrack against play on the same track)
+            this.currentTrack = randomTrack;
+            const playResult = await this.play(null, 0);
+            if (!playResult || !playResult.success) {
+                return false;
+            }
 
             // Update now playing embed for autoplay track
-            const MusicEmbedManager = require('./MusicEmbedManager');
             if (this.guild.client.musicEmbedManager) {
                 await this.guild.client.musicEmbedManager.updateNowPlayingEmbed(this);
             }
 
+            return true;
         } catch (error) {
-            console.error('❌ Autoplay error:', error.message);
+            console.error('❌ Autoplay error:', error?.message || error);
+            return false;
         }
     }
 

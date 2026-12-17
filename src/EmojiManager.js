@@ -21,7 +21,7 @@ const ICON_DEFS = {
     loop_track: { name: 'mb_loop_track', fallback: '🔂' },
     shuffle: { name: 'mb_shuffle', fallback: '🔀' },
     queue: { name: 'mb_queue', fallback: '📋' },
-    autoplay: { name: 'mb_autoplay', fallback: '🎲' },
+    autoplay: { name: 'mb_autoplay', fallback: '♾️' },
     lyrics: { name: 'mb_lyrics', fallback: '🎤' },
     live_lyrics: { name: 'mb_live_lyrics', fallback: '🎞️' },
     like: { name: 'mb_like', fallback: '❤️' },

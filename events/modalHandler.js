@@ -17,8 +17,8 @@ module.exports = {
       if (interaction.isStringSelectMenu()) {
         if (interaction.customId.startsWith("autoplay_genre:")) {
           await this.handleAutoplayGenre(interaction, client);
-          return;
         }
+        return;
       }
 
       // Handle modals
@@ -93,14 +93,16 @@ module.exports = {
 
     // Enable autoplay with selected genre
     player.autoplay = selectedGenre;
+    player.scheduleStatePersist?.("autoplay-on", 200);
 
     const genreName = await LanguageManager.getTranslation(
       guild?.id,
       `genres.${selectedGenre}`
     );
+    const autoplayIcon = client.emojiManager?.get("autoplay") || "♾️";
     const embed = new EmbedBuilder()
       .setTitle(
-        "🎲 " +
+        `${autoplayIcon} ` +
           (await LanguageManager.getTranslation(
             guild?.id,
             "buttonhandler.autoplay_enabled"
