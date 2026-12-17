@@ -2,23 +2,61 @@ const youtubedl = require('youtube-dl-exec');
 const config = require('../config');
 const LanguageManager = require('./LanguageManager');
 const axios = require('axios');
+const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const CookieManager = require('./CookieManager');
 
-// Bounded in-memory caches for search & info results (prevents unbounded RAM growth)
+// Persistent Keep-Alive HTTP client to avoid repeated TCP/TLS handshakes on YouTube scraping
+const ytAxios = axios.create({
+    timeout: 7000,
+    httpAgent: new http.Agent({ keepAlive: true, maxSockets: 16 }),
+    httpsAgent: new https.Agent({ keepAlive: true, maxSockets: 16 }),
+});
+
+// Bounded in-memory caches for search, info, and direct stream URLs
 const searchCache = new Map();
 const infoCache = new Map();
-const CACHE_TTL = 20 * 60 * 1000; // 20 minutes
-const MAX_CACHE_ENTRIES = 150;
+const streamCache = new Map();
+const inFlightStreams = new Map(); // Deduplicate concurrent yt-dlp getStream calls for the same URL
+const CACHE_TTL = 20 * 60 * 1000; // 20 minutes for search/info
+const STREAM_CACHE_TTL = 2 * 60 * 60 * 1000; // 2 hours for stream URLs (also checks URL expire param)
+const MAX_CACHE_ENTRIES = 200;
 
-function setBoundedCache(cache, key, data) {
+function setBoundedCache(cache, key, data, expiresAt = null) {
     if (cache.has(key)) cache.delete(key);
-    cache.set(key, { data, timestamp: Date.now() });
+    cache.set(key, { data, timestamp: Date.now(), expiresAt });
     if (cache.size > MAX_CACHE_ENTRIES) {
         const oldestKey = cache.keys().next().value;
         if (oldestKey !== undefined) cache.delete(oldestKey);
     }
+}
+
+function getStreamCacheExpiry(url) {
+    let expiresAt = Date.now() + STREAM_CACHE_TTL;
+    try {
+        const match = typeof url === 'string' && url.match(/[?&]expire=(\d+)/);
+        if (match) {
+            // Keep a 5-minute safety margin before YouTube's actual expiration
+            const urlExpireMs = (parseInt(match[1], 10) - 300) * 1000;
+            if (urlExpireMs > Date.now() && urlExpireMs < expiresAt) {
+                expiresAt = urlExpireMs;
+            }
+        }
+    } catch (_) {}
+    return expiresAt;
+}
+
+function getCachedStream(url) {
+    const entry = streamCache.get(url);
+    if (!entry) return null;
+    const now = Date.now();
+    if ((entry.expiresAt && now >= entry.expiresAt) || now - entry.timestamp >= STREAM_CACHE_TTL) {
+        streamCache.delete(url);
+        return null;
+    }
+    return entry.data;
 }
 
 // Periodically evict expired entries so idle bots stay lean in RAM
@@ -29,6 +67,11 @@ setInterval(() => {
     }
     for (const [k, v] of infoCache) {
         if (now - v.timestamp >= CACHE_TTL) infoCache.delete(k);
+    }
+    for (const [k, v] of streamCache) {
+        if ((v.expiresAt && now >= v.expiresAt) || now - v.timestamp >= STREAM_CACHE_TTL) {
+            streamCache.delete(k);
+        }
     }
 }, 10 * 60 * 1000).unref();
 
@@ -41,7 +84,9 @@ class YouTube {
             // Optimization flags
             noPlaylist: true,
             quiet: true,
-            concurrentFragments: 5,
+            noCheckFormats: true,
+            socketTimeout: 10,
+            concurrentFragments: 8,
             bufferSize: '16M',
             httpChunkSize: '10M',
             ...extraOptions
@@ -181,7 +226,7 @@ class YouTube {
                 'Accept-Language': 'en-US,en;q=0.9'
             };
 
-            const response = await axios.get(url, {
+            const response = await ytAxios.get(url, {
                 headers,
                 timeout: 7000
             });
@@ -378,11 +423,12 @@ class YouTube {
 
             const videoId = this.extractVideoId(url);
 
-            // 1. Try yt-dlp first
+            // 1. Try yt-dlp first (include audio format so streamInfo is extracted in the same single call!)
             let info = null;
             try {
                 info = await this.runYtDlp(url, {
                     dumpSingleJson: true,
+                    format: config.ytdl.format || '251/250/249/bestaudio[acodec=opus]/bestaudio/ba',
                     preferFreeFormats: true,
                     skipDownload: true
                 });
@@ -394,10 +440,23 @@ class YouTube {
             const unknownArtist = guildId ? await LanguageManager.getTranslation(guildId, 'youtube.unknown_artist') : 'Unknown Artist';
 
             if (info && (info.title || info.id)) {
+                const baseStreamUrl = info.url || null;
+                const extractedStreamInfo = baseStreamUrl ? {
+                    url: baseStreamUrl,
+                    rawUrl: baseStreamUrl,
+                    type: info.acodec && info.acodec.includes('opus') ? 'opus' : 'arbitrary',
+                    duration: info.duration || 0,
+                    bitrate: info.abr || info.tbr || 0,
+                    canSeek: /googlevideo\.com/i.test(baseStreamUrl),
+                    format: info.format,
+                    httpHeaders: info.http_headers || {}
+                } : null;
+
+                const canonicalUrl = info.webpage_url || url;
                 const track = {
                     title: info.title || unknownTitle,
                     artist: info.uploader || info.channel || unknownArtist,
-                    url: info.webpage_url || url,
+                    url: canonicalUrl,
                     duration: info.duration || 0,
                     thumbnail: info.thumbnail || (info.thumbnails && info.thumbnails.length > 0 ? info.thumbnails[info.thumbnails.length - 1].url : null),
                     thumbnails: info.thumbnails || [],
@@ -407,17 +466,17 @@ class YouTube {
                     views: info.view_count,
                     uploadDate: info.upload_date,
                     description: info.description ? String(info.description).slice(0, 300) : '',
-                    streamInfo: info.url ? {
-                        url: info.url,
-                        type: info.acodec && info.acodec.includes('opus') ? 'opus' : 'arbitrary',
-                        duration: info.duration || 0,
-                        bitrate: info.abr || info.tbr || 0,
-                        format: info.format,
-                        httpHeaders: info.http_headers || {}
-                    } : null
+                    streamInfo: extractedStreamInfo
                 };
 
                 setBoundedCache(infoCache, url, track);
+                if (extractedStreamInfo) {
+                    const exp = getStreamCacheExpiry(baseStreamUrl);
+                    setBoundedCache(streamCache, url, extractedStreamInfo, exp);
+                    if (canonicalUrl !== url) {
+                        setBoundedCache(streamCache, canonicalUrl, extractedStreamInfo, exp);
+                    }
+                }
                 return track;
             }
 
@@ -432,7 +491,7 @@ class YouTube {
 
                 // 3. oEmbed fallback
                 try {
-                    const oembedRes = await axios.get(`https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`, { timeout: 4000 });
+                    const oembedRes = await ytAxios.get(`https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`, { timeout: 4000 });
                     if (oembedRes.data && oembedRes.data.title) {
                         const track = {
                             title: oembedRes.data.title || unknownTitle,
@@ -461,6 +520,115 @@ class YouTube {
         }
     }
 
+    static _buildStreamResult(baseInfo, url, startSeconds = 0, returnStream = false) {
+        const baseUrl = baseInfo.rawUrl || baseInfo.url;
+        const canSeek = /googlevideo\.com/i.test(baseUrl);
+        let finalUrl = baseUrl;
+
+        const seekSeconds = Math.max(0, Number(startSeconds) || 0);
+        if (seekSeconds > 0 && canSeek) {
+            const startMs = Math.floor(seekSeconds * 1000);
+            const separator = baseUrl.includes('?') ? '&' : '?';
+            finalUrl = `${baseUrl}${separator}begin=${startMs}`;
+        }
+
+        const result = {
+            ...baseInfo,
+            url: finalUrl,
+            rawUrl: baseUrl,
+            canSeek,
+        };
+
+        if (returnStream) {
+            const { subprocess } = this.runYtDlpExec(url, {
+                output: '-',
+                format: config.ytdl.format || 'bestaudio/best',
+            }, { stdio: ['ignore', 'pipe', 'ignore'] });
+            subprocess.catch(() => {});
+            result.stream = subprocess.stdout;
+            result.subprocess = subprocess;
+        }
+
+        return result;
+    }
+
+    static async _fetchBaseStreamInfo(url, guildId = null) {
+        // Deduplicate concurrent yt-dlp invocations for the same URL
+        if (inFlightStreams.has(url)) {
+            return await inFlightStreams.get(url);
+        }
+
+        const promise = (async () => {
+            const audioFormat = config.ytdl.format || '251/250/249/bestaudio[acodec=opus]/bestaudio/ba';
+            let baseInfo = null;
+
+            // Fast path: lightweight --print avoids serializing 1MB+ of full video JSON
+            try {
+                const rawOut = await this.runYtDlp(url, {
+                    format: audioFormat,
+                    skipDownload: true,
+                    print: '%(url)s\n%(duration)s\n%(acodec)s\n%(abr)s\n%(format)s',
+                });
+                if (typeof rawOut === 'string' && rawOut.trim().startsWith('http')) {
+                    const lines = rawOut.trim().split('\n');
+                    const streamUrl = lines[0]?.trim();
+                    if (streamUrl && streamUrl.startsWith('http')) {
+                        const dur = parseFloat(lines[1]);
+                        const acodec = (lines[2] || '').trim();
+                        const abr = parseFloat(lines[3]);
+                        const fmt = (lines[4] || '').trim();
+                        baseInfo = {
+                            url: streamUrl,
+                            rawUrl: streamUrl,
+                            type: acodec.includes('opus') ? 'opus' : 'arbitrary',
+                            duration: Number.isFinite(dur) ? dur : 0,
+                            bitrate: Number.isFinite(abr) ? abr : 0,
+                            canSeek: /googlevideo\.com/i.test(streamUrl),
+                            format: fmt || 'opus',
+                            httpHeaders: {}
+                        };
+                    }
+                }
+            } catch (_) {
+                // Fall back to dumpSingleJson below
+            }
+
+            if (!baseInfo) {
+                const info = await this.runYtDlp(url, {
+                    dumpSingleJson: true,
+                    format: audioFormat,
+                    skipDownload: true,
+                });
+
+                if (!info || !info.url) {
+                    const errorMsg = guildId ? await LanguageManager.getTranslation(guildId, 'youtube.no_stream_url') : 'No stream URL found';
+                    throw new Error(errorMsg);
+                }
+
+                baseInfo = {
+                    url: info.url,
+                    rawUrl: info.url,
+                    type: info.acodec && info.acodec.includes('opus') ? 'opus' : 'arbitrary',
+                    duration: info.duration || 0,
+                    bitrate: info.abr || info.tbr || 0,
+                    canSeek: /googlevideo\.com/i.test(info.url),
+                    format: info.format,
+                    httpHeaders: info.http_headers || {}
+                };
+            }
+
+            setBoundedCache(streamCache, url, baseInfo, getStreamCacheExpiry(baseInfo.rawUrl));
+            return baseInfo;
+        })();
+
+        inFlightStreams.set(url, promise);
+        try {
+            return await promise;
+        } finally {
+            inFlightStreams.delete(url);
+        }
+    }
+
     static async getStream(url, guildId = null, startSeconds = 0, returnStream = false) {
         try {
             if (!url) {
@@ -468,51 +636,14 @@ class YouTube {
                 throw new Error(errorMsg);
             }
 
-            // Get stream URL with simple format
-            const info = await this.runYtDlp(url, {
-                dumpSingleJson: true,
-                format: config.ytdl.format || 'bestaudio/best',
-            });
-
-            if (!info || !info.url) {
-                const errorMsg = guildId ? await LanguageManager.getTranslation(guildId, 'youtube.no_stream_url') : 'No stream URL found';
-                throw new Error(errorMsg);
+            // Instant cache hit (<1ms) if stream URL is still valid
+            const cached = getCachedStream(url);
+            if (cached) {
+                return this._buildStreamResult(cached, url, startSeconds, returnStream);
             }
 
-            const baseUrl = info.url;
-            const canSeek = /googlevideo\.com/i.test(baseUrl);
-            let finalUrl = baseUrl;
-
-            const seekSeconds = Math.max(0, Number(startSeconds) || 0);
-            if (seekSeconds > 0 && canSeek) {
-                const startMs = Math.floor(seekSeconds * 1000);
-                const separator = baseUrl.includes('?') ? '&' : '?';
-                finalUrl = `${baseUrl}${separator}begin=${startMs}`;
-            }
-
-            const result = {
-                url: finalUrl,
-                rawUrl: baseUrl,
-                type: info.acodec && info.acodec.includes('opus') ? 'opus' : 'arbitrary',
-                duration: info.duration || 0,
-                bitrate: info.abr || info.tbr || 0,
-                canSeek,
-                format: info.format,
-                httpHeaders: info.http_headers || {}
-            };
-
-            if (returnStream) {
-                const { subprocess, cookieCopy } = this.runYtDlpExec(url, {
-                    output: '-',
-                    format: config.ytdl.format || 'bestaudio/best',
-                }, { stdio: ['ignore', 'pipe', 'ignore'] });
-                // Prevent unhandled promise rejection if subprocess is killed/terminated later
-                subprocess.catch(() => {});
-                result.stream = subprocess.stdout;
-                result.subprocess = subprocess;
-            }
-
-            return result;
+            const baseInfo = await this._fetchBaseStreamInfo(url, guildId);
+            return this._buildStreamResult(baseInfo, url, startSeconds, returnStream);
         } catch (error) {
             throw error;
         }
