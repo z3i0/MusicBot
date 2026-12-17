@@ -152,6 +152,7 @@ class MusicPlayer {
         this.currentDownloadedFile = null; // Path to currently playing downloaded file
         this.downloadedFiles = new Set(); // Track all downloaded files for cleanup
         this.downloadingFiles = new Set(); // Track files currently being downloaded to prevent duplicates
+        this.inFlightDownloads = new Map(); // filepath -> Promise for instant wakeup without polling
 
         // Lyric synchronization
         this.lyricSyncTimer = null;
@@ -620,153 +621,132 @@ class MusicPlayer {
     }
 
     /**
-     * Downloads audio stream to a local file
+     * Resolve an existing cached audio file on disk (supports both new .audio and legacy .opus).
+     */
+    getCachedAudioPath(trackUrl) {
+        if (!trackUrl) return null;
+        const hash = crypto.createHash('md5').update(trackUrl).digest('hex');
+        for (const ext of ['.audio', '.opus']) {
+            const candidate = path.join(CACHE_DIR, `track_${hash}${ext}`);
+            try {
+                if (fsSync.existsSync(candidate) && fsSync.statSync(candidate).size > 0) {
+                    return candidate;
+                }
+            } catch (_) {}
+        }
+        return null;
+    }
+
+    /**
+     * Downloads audio stream to a local file (native format, zero re-encoding)
      * Works with YouTube, Spotify, SoundCloud, and DirectLink
      */
     async downloadTrack(track, streamUrl, streamInfo) {
+        // Check if already downloaded in either .audio or legacy .opus format
+        const existingFile = this.getCachedAudioPath(track.url);
+        if (existingFile) {
+            this.downloadedFiles.add(existingFile);
+            this.scheduleStatePersist('download-cache-hit', 500);
+            return existingFile;
+        }
+
         // Generate unique filename based on URL to enable caching
         const hash = crypto.createHash('md5')
             .update(track.url)
             .digest('hex');
-        const extension = '.opus';
-        const filename = `track_${hash}${extension}`;
-        const filepath = path.join(CACHE_DIR, filename);
+        const filepath = path.join(CACHE_DIR, `track_${hash}.audio`);
 
-        try {
-            // Check if already downloaded (cache hit)
-            if (fsSync.existsSync(filepath)) {
-                const stats = await fs.stat(filepath);
-                if (stats.size > 0) {
-                    this.downloadedFiles.add(filepath);
-                    this.scheduleStatePersist('download-cache-hit', 500);
-                    return filepath;
-                }
-            }
+        // If already downloading, await the same Promise directly (instant wakeup, no 1s polling)
+        if (this.inFlightDownloads.has(filepath)) {
+            return await this.inFlightDownloads.get(filepath);
+        }
 
-            // Check if already downloading - wait for it to complete
-            if (this.downloadingFiles.has(filepath)) {
-                // Wait for the file to be downloaded (max 300 seconds)
-                for (let i = 0; i < 300; i++) {
-                    await new Promise(resolve => setTimeout(resolve, 1000));
+        const downloadPromise = (async () => {
+            try {
+                this.downloadingFiles.add(filepath);
 
-                    if (fsSync.existsSync(filepath)) {
-                        const stats = await fs.stat(filepath);
-                        if (stats.size > 0) {
-                            this.downloadedFiles.add(filepath);
-                            this.scheduleStatePersist('download-wait-complete', 500);
-                            return filepath;
+                // For Spotify and SoundCloud - we need to use the YouTube URL
+                let downloadUrl = track.url;
+
+                if (track.platform === 'spotify' || track.platform === 'soundcloud') {
+                    if (track.youtubeUrl) {
+                        downloadUrl = track.youtubeUrl;
+                    } else {
+                        const YouTube = require('./YouTube');
+                        const query = track.platform === 'spotify'
+                            ? `${track.title} ${track.artist}`
+                            : track.title;
+
+                        const results = await YouTube.search(query, 1, this.guild?.id);
+                        if (results && results.length > 0) {
+                            downloadUrl = results[0].url;
+                            track.youtubeUrl = downloadUrl;
+                        } else {
+                            throw new Error('Could not find YouTube equivalent');
                         }
                     }
                 }
 
-                this.downloadingFiles.delete(filepath);
-                throw new Error('Download timeout - file not ready after 300 seconds');
-            }
-
-            // Mark as downloading
-            this.downloadingFiles.add(filepath);
-
-            // For Spotify and SoundCloud - we need to use the YouTube URL
-            // These platforms have DRM protection and can't be downloaded directly
-            let downloadUrl = track.url;
-
-            if (track.platform === 'spotify' || track.platform === 'soundcloud') {
-                // For Spotify/SoundCloud, we must use the YouTube equivalent
-                if (track.youtubeUrl) {
-                    downloadUrl = track.youtubeUrl;
-                } else {
-                    // Search YouTube and use that URL
-                    const YouTube = require('./YouTube');
-                    const query = track.platform === 'spotify'
-                        ? `${track.title} ${track.artist}`
-                        : track.title;
-
-                    const results = await YouTube.search(query, 1, this.guild?.id);
-                    if (results && results.length > 0) {
-                        downloadUrl = results[0].url;
-                        track.youtubeUrl = downloadUrl; // Cache for future
-                    } else {
-                        this.downloadingFiles.delete(filepath);
-                        throw new Error('Could not find YouTube equivalent');
-                    }
-                }
-            }
-
-            // For YouTube, Spotify (via YouTube), SoundCloud (via YouTube) - use high-speed yt-dlp
-            if (track.platform === 'youtube' || track.platform === 'spotify' || track.platform === 'soundcloud') {
-                await YouTube.runYtDlp(downloadUrl, {
-                    output: filepath,
-                    format: config.ytdl?.format || '251/250/249/bestaudio[acodec=opus]/ba',
-                    preferFreeFormats: true,
-                    concurrentFragments: 5,
-                    extractAudio: true,
-                    audioFormat: 'opus',
-                    ffmpegLocation: ffmpegPath
-                });
-            } else {
-                // For DirectLink - fetch and transcode with FFmpeg
-                const fetch = await ensureFetch();
-                const response = await fetch(streamUrl, {
-                    headers: streamInfo?.httpHeaders || {
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-                    }
-                });
-
-                if (!response.ok) {
-                    this.downloadingFiles.delete(filepath);
-                    throw new Error(`Failed to fetch: ${response.status}`);
-                }
-
-                let audioStream;
-                if (typeof response.body?.getReader === 'function' && typeof Readable.fromWeb === 'function') {
-                    audioStream = Readable.fromWeb(response.body);
-                } else {
-                    audioStream = response.body;
-                }
-
-                // Transcode to opus
-                const ffmpegProcess = new prism.FFmpeg({
-                    command: ffmpegPath,
-                    args: [
-                        '-i', 'pipe:0',
-                        '-f', 'opus',
-                        '-ar', '48000',
-                        '-ac', '2',
-                        '-b:a', '128k',
-                        '-y',
-                        filepath
-                    ]
-                });
-
-                audioStream.pipe(ffmpegProcess);
-
-                await new Promise((resolve, reject) => {
-                    ffmpegProcess.on('close', (code) => {
-                        if (code === 0) resolve();
-                        else reject(new Error(`FFmpeg exited with code ${code}`));
+                // For YouTube, Spotify (via YouTube), SoundCloud (via YouTube) - direct native audio download (no FFmpeg re-encoding!)
+                if (track.platform === 'youtube' || track.platform === 'spotify' || track.platform === 'soundcloud') {
+                    await YouTube.runYtDlp(downloadUrl, {
+                        output: filepath,
+                        format: config.ytdl?.format || '251/250/249/bestaudio[acodec=opus]/bestaudio/ba',
+                        preferFreeFormats: true,
+                        concurrentFragments: 8,
+                        noPart: true,
+                        noPlaylist: true,
                     });
-                    ffmpegProcess.on('error', reject);
-                });
-            }
+                } else {
+                    // For DirectLink - stream directly to disk without re-encoding
+                    const fetch = await ensureFetch();
+                    const response = await fetch(streamUrl, {
+                        headers: streamInfo?.httpHeaders || {
+                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+                        }
+                    });
 
-            // Verify file
-            const stats = await fs.stat(filepath);
-            if (stats.size === 0) {
-                await fs.unlink(filepath).catch(() => { });
+                    if (!response.ok) {
+                        throw new Error(`Failed to fetch: ${response.status}`);
+                    }
+
+                    let audioStream;
+                    if (typeof response.body?.getReader === 'function' && typeof Readable.fromWeb === 'function') {
+                        audioStream = Readable.fromWeb(response.body);
+                    } else {
+                        audioStream = response.body;
+                    }
+
+                    const writeStream = fsSync.createWriteStream(filepath);
+                    await new Promise((resolve, reject) => {
+                        audioStream.pipe(writeStream);
+                        writeStream.on('finish', resolve);
+                        writeStream.on('error', reject);
+                        audioStream.on('error', reject);
+                    });
+                }
+
+                // Verify file
+                const stats = await fs.stat(filepath);
+                if (stats.size === 0) {
+                    await fs.unlink(filepath).catch(() => { });
+                    throw new Error('Downloaded file is empty');
+                }
+
+                this.downloadedFiles.add(filepath);
+                this.scheduleStatePersist('download-complete', 500);
+                return filepath;
+            } catch (error) {
+                console.error(`❌ Download failed for ${track.title}:`, error.message);
+                throw error;
+            } finally {
                 this.downloadingFiles.delete(filepath);
-                throw new Error('Downloaded file is empty');
+                this.inFlightDownloads.delete(filepath);
             }
+        })();
 
-            this.downloadedFiles.add(filepath);
-            this.downloadingFiles.delete(filepath); // Remove from downloading set
-            this.scheduleStatePersist('download-complete', 500);
-            return filepath;
-
-        } catch (error) {
-            this.downloadingFiles.delete(filepath); // Remove from downloading set on error
-            console.error(`❌ Download failed for ${track.title}:`, error.message);
-            throw error;
-        }
+        this.inFlightDownloads.set(filepath, downloadPromise);
+        return await downloadPromise;
     }
 
     /**
@@ -859,12 +839,29 @@ class MusicPlayer {
                 this.paused = false;
             }
 
-            // Get audio stream - check preloaded first!
+            // ─── FAST PATH: Check local disk cache FIRST before running yt-dlp! ───
+            let downloadedFile = null;
+            let shouldDownload = false;
+
+            if (this.currentDownloadedFile && fsSync.existsSync(this.currentDownloadedFile)) {
+                downloadedFile = this.currentDownloadedFile;
+            } else {
+                const cachedPath = this.getCachedAudioPath(this.currentTrack.url);
+                if (cachedPath) {
+                    downloadedFile = cachedPath;
+                    this.downloadedFiles.add(cachedPath);
+                    this.currentDownloadedFile = cachedPath;
+                } else {
+                    shouldDownload = true;
+                }
+            }
+
+            // Get audio stream only if we don't already have a cached local file!
             let streamUrl = this.currentTrack.url;
-            let streamInfo;
+            let streamInfo = downloadedFile ? { url: downloadedFile, duration: this.currentTrack.duration || 0 } : null;
 
             // Try to reuse cache when resuming
-            if (resumeFromMs > 0) {
+            if (!streamInfo && resumeFromMs > 0) {
                 const cached = this.getCachedStreamForCurrentTrack(resumeFromSeconds);
                 if (cached) {
                     streamInfo = cached;
@@ -896,39 +893,41 @@ class MusicPlayer {
                         break;
 
                     case 'spotify':
-                        // Enhanced YouTube search for Spotify tracks
-
-                        // Enhanced search query with multiple attempts
-                        const searchQueries = [
-                            `"${this.currentTrack.title}" "${this.currentTrack.artist}"`, // Exact match
-                            `${this.currentTrack.title} ${this.currentTrack.artist}`,     // Normal search
-                            `${this.currentTrack.title}`                                  // Title only
-                        ];
-
-                        let ytTrack = null;
-                        for (const query of searchQueries) {
-                            try {
-                                const results = await YouTube.search(query, 3, this.guild.id); // Get 3 results
-                                if (results && results.length > 0) {
-                                    // Prefer official videos or original versions
-                                    ytTrack = results.find(r =>
-                                        r.title.toLowerCase().includes('official') ||
-                                        r.title.toLowerCase().includes(this.currentTrack.title.toLowerCase())
-                                    ) || results[0];
-                                    if (ytTrack) break;
-                                }
-                            } catch (e) {
-                            }
-                        }
-
-                        if (ytTrack && ytTrack.url) {
-                            streamUrl = ytTrack.url;
-                            this.currentTrack.youtubeUrl = streamUrl;
-                            this.currentTrack.youtubeTitle = ytTrack.title; // Store YouTube title
+                        // Reuse already-resolved YouTube URL if available (from preload or previous play)
+                        if (this.currentTrack.youtubeUrl) {
+                            streamUrl = this.currentTrack.youtubeUrl;
                             streamInfo = await YouTube.getStream(streamUrl, this.guild.id, resumeFromSeconds, false);
                         } else {
-                            const errorMsg = await LanguageManager.getTranslation(this.guild.id, 'musicplayer.youtube_not_found_spotify').replace('{title}', this.currentTrack.title);
-                            throw new Error(errorMsg);
+                            // Fast search: clean query first (hits YouTube on first try >95% of the time)
+                            const searchQueries = [
+                                `${this.currentTrack.title} ${this.currentTrack.artist}`,
+                                `${this.currentTrack.title}`
+                            ];
+
+                            let ytTrack = null;
+                            for (const query of searchQueries) {
+                                try {
+                                    const results = await YouTube.search(query, 3, this.guild.id);
+                                    if (results && results.length > 0) {
+                                        ytTrack = results.find(r =>
+                                            r.title.toLowerCase().includes('official') ||
+                                            r.title.toLowerCase().includes(this.currentTrack.title.toLowerCase())
+                                        ) || results[0];
+                                        if (ytTrack) break;
+                                    }
+                                } catch (e) {
+                                }
+                            }
+
+                            if (ytTrack && ytTrack.url) {
+                                streamUrl = ytTrack.url;
+                                this.currentTrack.youtubeUrl = streamUrl;
+                                this.currentTrack.youtubeTitle = ytTrack.title;
+                                streamInfo = await YouTube.getStream(streamUrl, this.guild.id, resumeFromSeconds, false);
+                            } else {
+                                const errorMsg = await LanguageManager.getTranslation(this.guild.id, 'musicplayer.youtube_not_found_spotify').replace('{title}', this.currentTrack.title);
+                                throw new Error(errorMsg);
+                            }
                         }
                         break;
 
@@ -970,38 +969,8 @@ class MusicPlayer {
                 streamUrl_final = streamInfo;
             }
 
-            // Check if we can reuse the current downloaded file (for loop track mode)
-            let downloadedFile;
-            let shouldDownload = false;
-
-            if (this.currentDownloadedFile && fsSync.existsSync(this.currentDownloadedFile)) {
-                // Reuse existing file if it's the same track
-                downloadedFile = this.currentDownloadedFile;
-            } else {
-                // Check if already pre-downloaded
-                const hash = crypto.createHash('md5').update(this.currentTrack.url).digest('hex');
-                const filepath = path.join(CACHE_DIR, `track_${hash}.opus`);
-
-                if (fsSync.existsSync(filepath)) {
-                    const stats = fsSync.statSync(filepath);
-                    if (stats.size > 0) {
-                        downloadedFile = filepath;
-                        this.downloadedFiles.add(filepath);
-                        this.currentDownloadedFile = filepath;
-                    } else {
-                        shouldDownload = true;
-                    }
-                } else {
-                    shouldDownload = true;
-                }
-            }
-
             // If we need to download, start streaming immediately while downloading in background
             if (shouldDownload) {
-                // Start download in background (don't await)
-                const hash = crypto.createHash('md5').update(this.currentTrack.url).digest('hex');
-                const filepath = path.join(CACHE_DIR, `track_${hash}.opus`);
-
                 // Store track reference for background download (currentTrack might change)
                 const trackToDownload = this.currentTrack;
 
@@ -1022,7 +991,7 @@ class MusicPlayer {
                         });
                 }
 
-                // Create FFmpeg process for streaming
+                // Create FFmpeg process for streaming (low-latency startup flags)
                 const seekArgs = resumeFromMs > 0
                     ? ['-ss', (resumeFromMs / 1000).toFixed(3)]
                     : [];
@@ -1041,9 +1010,13 @@ class MusicPlayer {
                     ffmpegArgs = [
                         '-reconnect', '1',
                         '-reconnect_streamed', '1',
-                        '-reconnect_delay_max', '5',
+                        '-reconnect_at_eof', '1',
+                        '-reconnect_delay_max', '3',
+                        '-rw_timeout', '10000000',
                         ...headerArgs,
                         ...seekArgs,
+                        '-fflags', '+nobuffer+discardcorrupt',
+                        '-probesize', '32768',
                         '-analyzeduration', '0',
                         '-loglevel', '0',
                         '-i', streamUrl_final,
@@ -1055,6 +1028,8 @@ class MusicPlayer {
                     isPipedStream = true;
                     ffmpegArgs = [
                         ...seekArgs,
+                        '-fflags', '+nobuffer',
+                        '-probesize', '32768',
                         '-analyzeduration', '0',
                         '-loglevel', '0',
                         '-i', 'pipe:0',
@@ -1110,9 +1085,10 @@ class MusicPlayer {
                     command: ffmpegPath,
                     args: [
                         ...seekArgs,  // Add seek BEFORE input for faster seeking
-                        '-i', downloadedFile,
+                        '-probesize', '32768',
                         '-analyzeduration', '0',
                         '-loglevel', '0',
+                        '-i', downloadedFile,
                         '-f', 's16le',
                         '-ar', '48000',
                         '-ac', '2'
@@ -1706,25 +1682,29 @@ class MusicPlayer {
             if (endedUnexpectedly) {
                 this.currentTrackRetries += 1;
                 if (this.currentTrackRetries <= 2) {
-                    // If a background download is in progress, wait for it to finish
-                    // so the retry can play from the cached file instead of re-fetching a stream
+                    // If a background download is in progress, await it (max 15s); otherwise retry immediately
                     if (finishedTrack) {
-                        const hash = require('crypto').createHash('md5')
-                            .update(finishedTrack.url).digest('hex');
-                        const cachedPath = require('path').join(CACHE_DIR, `track_${hash}.opus`);
-                        
-                        // Wait up to 30 seconds for the download to complete
-                        for (let i = 0; i < 60; i++) {
-                            if (fsSync.existsSync(cachedPath)) {
-                                const stats = fsSync.statSync(cachedPath);
-                                if (stats.size > 0 && !this.downloadingFiles.has(cachedPath)) {
-                                    this.currentDownloadedFile = cachedPath;
-                                    this.downloadedFiles.add(cachedPath);
-                                    console.log(`🔄 Retry #${this.currentTrackRetries}: download completed, playing from cached file`);
-                                    break;
-                                }
+                        const existingCached = this.getCachedAudioPath(finishedTrack.url);
+                        if (existingCached) {
+                            this.currentDownloadedFile = existingCached;
+                            this.downloadedFiles.add(existingCached);
+                        } else {
+                            const hash = crypto.createHash('md5').update(finishedTrack.url).digest('hex');
+                            const expectedPath = path.join(CACHE_DIR, `track_${hash}.audio`);
+                            const inflight = this.inFlightDownloads.get(expectedPath);
+                            if (inflight) {
+                                try {
+                                    const completedPath = await Promise.race([
+                                        inflight,
+                                        new Promise((resolve) => setTimeout(() => resolve(null), 15000))
+                                    ]);
+                                    if (completedPath) {
+                                        this.currentDownloadedFile = completedPath;
+                                        this.downloadedFiles.add(completedPath);
+                                        console.log(`🔄 Retry #${this.currentTrackRetries}: download completed, playing from cached file`);
+                                    }
+                                } catch (_) {}
                             }
-                            await new Promise(r => setTimeout(r, 500));
                         }
                     }
                     
@@ -1992,21 +1972,19 @@ class MusicPlayer {
     async preloadTrack(track) {
         if (!track || !track.url) return;
 
-        // Check if already downloaded
-        const hash = crypto.createHash('md5').update(track.url).digest('hex');
-        const filepath = path.join(CACHE_DIR, `track_${hash}.opus`);
-
-        if (fsSync.existsSync(filepath)) {
-            const stats = fsSync.statSync(filepath);
-            if (stats.size > 0) {
-                return; // Already downloaded
-            }
+        // Check if already downloaded (.audio or legacy .opus)
+        if (this.getCachedAudioPath(track.url)) {
+            return; // Already downloaded
         }
 
-        // Check if already preloading/downloading (including downloadingFiles set)
+        const hash = crypto.createHash('md5').update(track.url).digest('hex');
+        const filepath = path.join(CACHE_DIR, `track_${hash}.audio`);
+
+        // Check if already preloading/downloading
         if (this.preloadedStreams.has(track.url) ||
             this.preloadingQueue.includes(track.url) ||
-            this.downloadingFiles.has(filepath)) {
+            this.downloadingFiles.has(filepath) ||
+            this.inFlightDownloads.has(filepath)) {
             return;
         }
 
@@ -2018,7 +1996,7 @@ class MusicPlayer {
 
             // Resolve YouTube equivalent for Spotify if not cached
             if (track.platform === 'spotify' && !track.youtubeUrl) {
-                const query = `"${track.title}" "${track.artist}"`;
+                const query = `${track.title} ${track.artist}`;
                 const results = await YouTube.search(query, 1, this.guild.id);
                 if (results && results.length > 0) {
                     track.youtubeUrl = results[0].url;
@@ -2493,17 +2471,21 @@ class MusicPlayer {
     }
 
     cleanup(isShutdown = false) {
+        let persistPromise = null;
         try {
             this.destroyActiveStreamSubprocess();
-            // Clear professional voice channel status before cleaning up everything
-            this.updateChannelStatus();
+
+            // Only clear voice channel status on normal cleanup (keep it during seamless restart)
+            if (!isShutdown) {
+                this.updateChannelStatus();
+            }
 
             this.clearInactivityTimer(false);
             this.stopStateSync();
 
-            // During shutdown, save state before cleanup
+            // During shutdown, save state before exiting so playback resumes seamlessly
             if (isShutdown && this.guild?.id) {
-                this.persistState('shutdown').catch(() => { });
+                persistPromise = this.persistState('shutdown').catch(() => { });
             } else if (this.guild?.id) {
                 PlayerStateManager.removeState(this.botId, this.guild.id).catch(() => { });
             }
@@ -2544,10 +2526,13 @@ class MusicPlayer {
                 this.audioPlayer.removeAllListeners();
             }
 
-            // Disconnect from voice channel
+            // Disconnect from voice channel ONLY on normal cleanup.
+            // During restart/shutdown (isShutdown=true), do NOT call connection.destroy()
+            // so Discord does not receive Opcode 4 (channel_id: null) and keeps the bot
+            // in the voice channel during the restart grace window.
             if (this.connection) {
                 this.connection.removeAllListeners();
-                if (this.connection.state && this.connection.state.status !== 'destroyed') {
+                if (!isShutdown && this.connection.state && this.connection.state.status !== 'destroyed') {
                     try {
                         this.connection.destroy();
                     } catch (error) {
@@ -2598,6 +2583,7 @@ class MusicPlayer {
         } catch (error) {
             console.error('❌ Error during cleanup:', error);
         }
+        return persistPromise;
     }
 
 

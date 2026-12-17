@@ -21,24 +21,45 @@ async function startBot(botRow) {
   }
 }
 
-// Graceful shutdown handling
+// Graceful shutdown handling (preserves Discord voice presence across fast restarts)
+let isShuttingDown = false;
 async function gracefulShutdown(signal) {
-  console.log(chalk.yellow(`\nReceived ${signal}. Gracefully shutting down all bots...`));
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(chalk.yellow(`\nReceived ${signal}. Saving sessions for seamless restart...`));
+
+  const saveTasks = [];
   for (const [slug, client] of activeClients.entries()) {
     try {
       if (client.players) {
         for (const player of client.players.values()) {
           try {
-            player.cleanup?.();
+            // Pass isShutdown=true so state is persisted & voice connection is NOT explicitly destroyed
+            const task = player.cleanup?.(true);
+            if (task && typeof task.then === "function") {
+              saveTasks.push(task);
+            }
           } catch (e) {}
         }
       }
-      client.destroy();
-      console.log(chalk.gray(`Stopped bot: ${slug}`));
+      // NOTE: Intentionally do NOT call client.destroy() here!
+      // client.destroy() sends WS Close Code 1000 which tells Discord to immediately kick
+      // the bot out of all voice channels. Exiting directly lets Discord hold the voice
+      // session during the restart grace window (~15-30s) so the restarted process
+      // seamlessly takes over without leaving/rejoining the voice channel.
+      console.log(chalk.gray(`Saved state for bot: ${slug}`));
     } catch (err) {
-      // ignore individual destroy errors
+      // ignore individual cleanup errors
     }
   }
+
+  if (saveTasks.length > 0) {
+    await Promise.race([
+      Promise.allSettled(saveTasks),
+      new Promise((resolve) => setTimeout(resolve, 2000)),
+    ]);
+  }
+
   process.exit(0);
 }
 
