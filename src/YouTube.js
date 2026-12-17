@@ -296,6 +296,149 @@ class YouTube {
         }
     }
 
+    static parseDurationText(durationText) {
+        if (typeof durationText !== 'string' || !/^\d+:\d{2}(:\d{2})?$/.test(durationText.trim())) {
+            return 0;
+        }
+        const parts = durationText.trim().split(':').reverse();
+        let duration = 0;
+        for (let i = 0; i < parts.length; i++) {
+            duration += parseInt(parts[i], 10) * Math.pow(60, i);
+        }
+        return Number.isFinite(duration) ? duration : 0;
+    }
+
+    /**
+     * Primary music search using YouTube Music InnerTube API (WEB_REMIX).
+     * Returns clean official songs (artist, album, duration, square art) without MV intros.
+     * Falls back cleanly to regular YouTube search when no songs match or on rate-limit.
+     */
+    static async searchYouTubeMusic(query, limit = 1, guildId = null) {
+        try {
+            if (this._ytMusicBackoffUntil && Date.now() < this._ytMusicBackoffUntil) {
+                return [];
+            }
+
+            const response = await axios.post(
+                'https://music.youtube.com/youtubei/v1/search?prettyPrint=false',
+                {
+                    context: {
+                        client: {
+                            clientName: 'WEB_REMIX',
+                            clientVersion: '1.20250101.01.00',
+                            hl: 'en',
+                            gl: 'US'
+                        }
+                    },
+                    query,
+                    // YouTube Music "Songs" tab filter
+                    params: 'EgWKAQIIAWoMEAMQBBAJEAoQBRAV'
+                },
+                {
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Origin': 'https://music.youtube.com',
+                        'Referer': 'https://music.youtube.com/',
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+                    },
+                    timeout: 5000,
+                    maxRedirects: 2,
+                    validateStatus: (status) => status >= 200 && status < 500
+                }
+            );
+
+            if (response.status === 403 || response.status === 429) {
+                this._ytMusicBackoffUntil = Date.now() + 5 * 60 * 1000;
+                return [];
+            }
+            if (response.status !== 200 || !response.data) {
+                return [];
+            }
+
+            const tabs = response.data?.contents?.tabbedSearchResultsRenderer?.tabs || [];
+            const sections = tabs[0]?.tabRenderer?.content?.sectionListRenderer?.contents || [];
+            const tracks = [];
+            const unknownTitle = guildId ? await LanguageManager.getTranslation(guildId, 'youtube.unknown_title') : 'Unknown Title';
+            const unknownArtist = guildId ? await LanguageManager.getTranslation(guildId, 'youtube.unknown_artist') : 'Unknown Artist';
+
+            for (const section of sections) {
+                const shelf = section?.musicShelfRenderer;
+                if (!shelf || !Array.isArray(shelf.contents)) continue;
+
+                for (const item of shelf.contents) {
+                    if (tracks.length >= limit) break;
+                    const renderer = item?.musicResponsiveListItemRenderer;
+                    if (!renderer) continue;
+
+                    const videoId =
+                        renderer.playlistItemData?.videoId ||
+                        renderer.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint?.watchEndpoint?.videoId;
+                    if (!videoId || !/^[\w-]{11}$/.test(videoId)) continue;
+
+                    const flexCols = renderer.flexColumns || [];
+                    const titleRuns = flexCols[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || [];
+                    const title = titleRuns.map(r => r.text).join('').trim() || unknownTitle;
+
+                    const subRuns = flexCols[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || [];
+                    const subParts = subRuns
+                        .map(r => r.text)
+                        .join('')
+                        .split('•')
+                        .map(s => s.trim())
+                        .filter(Boolean);
+
+                    // Extract duration from the last matching mm:ss / hh:mm:ss segment
+                    let duration = 0;
+                    for (let i = subParts.length - 1; i >= 0; i--) {
+                        const parsed = this.parseDurationText(subParts[i]);
+                        if (parsed > 0) {
+                            duration = parsed;
+                            subParts.splice(i, 1);
+                            break;
+                        }
+                    }
+                    if (!duration || duration <= 0) continue; // Skip live/unavailable items
+
+                    // Filter out generic type labels like "Song" / "Video"
+                    const metaParts = subParts.filter(p => !/^(song|video|single|ep|album)$/i.test(p));
+                    const artist = metaParts[0] || unknownArtist;
+                    const album = metaParts.length >= 2 ? metaParts[1] : null;
+
+                    const rawThumbs = renderer.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails || [];
+                    let thumbnail = rawThumbs[rawThumbs.length - 1]?.url || null;
+                    if (thumbnail && thumbnail.includes('googleusercontent.com')) {
+                        thumbnail = thumbnail.replace(/=w\d+-h\d+[^&\s]*/i, '=w544-h544-l90-rj');
+                    }
+
+                    tracks.push({
+                        title,
+                        artist,
+                        album,
+                        url: `https://www.youtube.com/watch?v=${videoId}`,
+                        duration,
+                        thumbnail,
+                        thumbnails: rawThumbs,
+                        platform: 'youtube',
+                        source: 'youtube_music',
+                        type: 'track',
+                        id: videoId,
+                        views: '0 views',
+                        uploadDate: 'Unknown date',
+                        description: '',
+                        streamInfo: null
+                    });
+                }
+
+                if (tracks.length >= limit) break;
+            }
+
+            return tracks;
+        } catch (error) {
+            console.log(`⚠️ YouTube Music search failed, falling back to YouTube: ${error?.message || error}`);
+            return [];
+        }
+    }
+
     static async search(query, limit = 1, guildId = null) {
         try {
             // Check cache
@@ -314,7 +457,18 @@ class YouTube {
                 return info ? [info] : [];
             }
 
-            // Try the ultra-fast HTTP scraper first (under 500ms)
+            // 1. Try YouTube Music InnerTube API first (official songs, clean artist/album metadata)
+            try {
+                const ytmTracks = await this.searchYouTubeMusic(query, limit, guildId);
+                if (ytmTracks && ytmTracks.length > 0) {
+                    setBoundedCache(searchCache, cacheKey, ytmTracks);
+                    return ytmTracks;
+                }
+            } catch (ytmError) {
+                console.log('⚠️ YouTube Music search failed, falling back to YouTube:', ytmError.message);
+            }
+
+            // 2. Fallback: ultra-fast YouTube HTTP scraper (under 500ms)
             try {
                 const tracks = await this.scrapeSearch(query, limit, guildId);
                 if (tracks && tracks.length > 0) {
@@ -716,9 +870,9 @@ class YouTube {
 
     static isYouTubeURL(url) {
         const patterns = [
-            /^https?:\/\/(www\.)?(youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/playlist\?list=)/,
-            /^https?:\/\/(www\.)?youtube\.com\/embed\/[a-zA-Z0-9_-]+/,
-            /^https?:\/\/(www\.)?youtube\.com\/v\/[a-zA-Z0-9_-]+/,
+            /^https?:\/\/(www\.|music\.|m\.)?(youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/playlist\?list=)/,
+            /^https?:\/\/(www\.|music\.|m\.)?youtube\.com\/embed\/[a-zA-Z0-9_-]+/,
+            /^https?:\/\/(www\.|music\.|m\.)?youtube\.com\/v\/[a-zA-Z0-9_-]+/,
         ];
         return patterns.some(pattern => pattern.test(url));
     }
