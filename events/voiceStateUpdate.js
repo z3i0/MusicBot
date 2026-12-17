@@ -58,8 +58,9 @@ module.exports = {
 
     const botChannelId = player.voiceChannel.id;
     if (oldState.channelId === botChannelId || newState.channelId === botChannelId) {
-      const channel = player.guild?.channels?.cache?.get(botChannelId) || player.voiceChannel;
-      const nonBots = channel?.members?.filter(m => !m.user.bot)?.size || 0;
+      const nonBots = typeof player.getVoiceListenerCount === 'function'
+        ? player.getVoiceListenerCount(botChannelId)
+        : ((player.guild?.channels?.cache?.get(botChannelId) || player.voiceChannel)?.members?.filter(m => !m.user?.bot)?.size || 0);
 
       if (nonBots === 0) {
         if (player.currentTrack && !player.pauseReasons?.has('alone')) {

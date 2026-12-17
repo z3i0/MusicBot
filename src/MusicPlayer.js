@@ -1378,6 +1378,27 @@ class MusicPlayer {
         return false;
     }
 
+    getVoiceListenerCount(channelId = this.voiceChannel?.id) {
+        if (!channelId || !this.guild) return 0;
+
+        const botId = this.guild.client?.user?.id;
+        const voiceStates = this.guild.voiceStates?.cache;
+
+        if (voiceStates) {
+            let count = 0;
+            for (const state of voiceStates.values()) {
+                if (state.channelId !== channelId) continue;
+                if (botId && state.id === botId) continue;
+                const isBot = state.member?.user?.bot ?? this.guild.client?.users?.cache?.get(state.id)?.bot ?? false;
+                if (!isBot) count++;
+            }
+            return count;
+        }
+
+        const channel = this.guild.channels?.cache?.get(channelId) || this.voiceChannel;
+        return channel?.members?.filter(member => !member.user?.bot)?.size || 0;
+    }
+
     startInactivityTimer(reason = 'inactivity') {
         if (this.inactivityTimer) return;
 
@@ -1390,8 +1411,7 @@ class MusicPlayer {
 
             if (reason === 'alone') {
                 const channelId = this.voiceChannel?.id;
-                const channel = channelId ? this.guild.channels.cache.get(channelId) : null;
-                const hasListeners = channel ? channel.members.filter(member => !member.user.bot).size > 0 : false;
+                const hasListeners = this.getVoiceListenerCount(channelId) > 0;
 
                 if (hasListeners) {
                     this.resumeFor('alone');

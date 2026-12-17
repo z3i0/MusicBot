@@ -144,11 +144,13 @@ module.exports = async function runSingleBot(botRow) {
       ApplicationCommandManager: 0,
       GuildMemberManager: {
         maxSize: 10,
-        keepOverLimit: (member) => member.id === client.user?.id,
+        keepOverLimit: (member) => member.id === client.user?.id || Boolean(member.voice?.channelId),
       },
       UserManager: {
         maxSize: 10,
-        keepOverLimit: (user) => user.id === client.user?.id,
+        keepOverLimit: (user) =>
+          user.id === client.user?.id ||
+          client.guilds.cache.some((g) => Boolean(g.voiceStates.cache.get(user.id)?.channelId)),
       },
     }),
     sweepers: {
@@ -159,11 +161,13 @@ module.exports = async function runSingleBot(botRow) {
       },
       users: {
         interval: 300, // Sweep users every 5 min
-        filter: () => (user) => user.id !== client.user?.id,
+        filter: () => (user) =>
+          user.id !== client.user?.id &&
+          !client.guilds.cache.some((g) => Boolean(g.voiceStates.cache.get(user.id)?.channelId)),
       },
       guildMembers: {
         interval: 300,
-        filter: () => (member) => member.id !== client.user?.id,
+        filter: () => (member) => member.id !== client.user?.id && !member.voice?.channelId,
       },
     },
   });
