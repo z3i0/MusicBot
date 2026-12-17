@@ -134,6 +134,7 @@ class MusicEmbedManager {
     async createNewMusicEmbed(player, track, member, interaction) {
         const hadLyricsBeforeSend = Boolean(player.hasLyrics && player.hasLyrics());
         const hadSyncedBeforeSend = Boolean(player.currentLyrics?.parsed);
+        const thumbnailBeforeSend = track?.thumbnail || null;
         const buttons = await this.createControlButtons(player);
         const components = await this.buildNowPlayingComponents(player, track, member.guild.id, buttons);
         const payload = {
@@ -173,10 +174,11 @@ class MusicEmbedManager {
         player.nowPlayingMessage = message;
         player.requesterId = member.id;
 
-        // If lyrics finished loading while the embed was being sent, update buttons immediately
+        // If lyrics or official artwork finished loading while the embed was being sent, update immediately
         const hasLyricsNow = Boolean(player.hasLyrics && player.hasLyrics());
         const hasSyncedNow = Boolean(player.currentLyrics?.parsed);
-        if ((hasLyricsNow && !hadLyricsBeforeSend) || (hasSyncedNow && !hadSyncedBeforeSend)) {
+        const thumbnailUpgraded = Boolean(track?.thumbnail && track.thumbnail !== thumbnailBeforeSend);
+        if ((hasLyricsNow && !hadLyricsBeforeSend) || (hasSyncedNow && !hadSyncedBeforeSend) || thumbnailUpgraded) {
             await this.updateNowPlayingEmbed(player);
         }
 

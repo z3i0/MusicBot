@@ -16,6 +16,7 @@ const DirectLink = require('./DirectLink');
 const LanguageManager = require('./LanguageManager');
 const PlayerStateManager = require('./PlayerStateManager');
 const LyricsManager = require('./LyricsManager');
+const ArtworkManager = require('./ArtworkManager');
 const prism = require('prism-media');
 let ffmpegPath = require('ffmpeg-static');
 try {
@@ -1177,6 +1178,9 @@ class MusicPlayer {
                 }
             });
 
+            // Resolve high-resolution official artwork in background (non-blocking)
+            this.fetchAndUpgradeArtwork(this.currentTrack).catch(() => {});
+
             return { success: true, track: this.currentTrack };
 
         } catch (error) {
@@ -1992,6 +1996,11 @@ class MusicPlayer {
     async preloadTrack(track) {
         if (!track || !track.url) return;
 
+        // Warm official artwork in background so transitions show studio cover immediately
+        if (!track._artworkResolved) {
+            this.fetchAndUpgradeArtwork(track).catch(() => {});
+        }
+
         // Check if already downloaded (.audio or legacy .opus)
         if (this.getCachedAudioPath(track.url)) {
             return; // Already downloaded
@@ -2367,6 +2376,47 @@ class MusicPlayer {
         if (this.stateSaveTimeout) {
             clearTimeout(this.stateSaveTimeout);
             this.stateSaveTimeout = null;
+        }
+    }
+
+    // ==================== ARTWORK SYSTEM ====================
+
+    async fetchAndUpgradeArtwork(targetTrack = this.currentTrack) {
+        try {
+            if (!targetTrack || targetTrack._artworkResolved) return;
+
+            const result = await ArtworkManager.resolveArtwork(targetTrack);
+            targetTrack._artworkResolved = true;
+
+            if (!result || !result.url || result.url === targetTrack.thumbnail) {
+                return;
+            }
+
+            if (!targetTrack.originalThumbnail) {
+                targetTrack.originalThumbnail = targetTrack.thumbnail || null;
+            }
+            targetTrack.thumbnail = result.url;
+            targetTrack.artworkSource = result.source;
+
+            // Only update Now Playing embed if this track is still the active track
+            if (!this.currentTrack || this.currentTrack.url !== targetTrack.url) {
+                return;
+            }
+
+            this.scheduleStatePersist('artwork-upgrade', 500);
+
+            const embedManager = this.guild?.client?.musicEmbedManager;
+            if (embedManager && !this.nowPlayingMessage) {
+                for (let i = 0; i < 12 && !this.nowPlayingMessage; i++) {
+                    await new Promise(r => setTimeout(r, 250));
+                }
+            }
+
+            if (embedManager && this.nowPlayingMessage && this.currentTrack?.url === targetTrack.url) {
+                await embedManager.updateNowPlayingEmbed(this);
+            }
+        } catch (error) {
+            console.log(`⚠️ Failed to resolve official artwork: ${error?.message || error}`);
         }
     }
 
