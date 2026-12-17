@@ -15,6 +15,7 @@ const {
 } = require('discord.js');
 const config = require('../config');
 const LanguageManager = require('./LanguageManager');
+const EmojiManager = require('./EmojiManager');
 
 class MusicEmbedManager {
     constructor(client) {
@@ -22,8 +23,9 @@ class MusicEmbedManager {
         this.processingQueue = new Map();
     }
 
-    async sequentialPreload(player, tracks) {
-        for (const track of tracks) {
+    async sequentialPreload(player, tracks, maxPreload = 2) {
+        const subset = Array.isArray(tracks) ? tracks.slice(0, maxPreload) : [];
+        for (const track of subset) {
             if (player.preloadedStreams.has(track.url) || player.preloadingQueue.includes(track.url)) continue;
             try {
                 await player.preloadTrack(track);
@@ -89,7 +91,8 @@ class MusicEmbedManager {
                 }
             }
 
-            this.sequentialPreload(player, player.queue.slice()).catch(err =>
+            // Preload only the next 2 queued tracks to keep transitions instant without saturating CPU/rate limits
+            this.sequentialPreload(player, player.queue, 2).catch(err =>
                 console.error('❌ Sequential preload error:', err.message)
             );
 
@@ -119,7 +122,7 @@ class MusicEmbedManager {
                 return;
             }
 
-            const infoMessage = await player.textChannel.send({ content: messageText || '✅ Added to queue' });
+            const infoMessage = await player.textChannel.send({ content: messageText || `${this.icon('check')} Added to queue` });
             setTimeout(async () => {
                 try { await infoMessage.delete(); } catch { }
             }, 10000);
@@ -131,11 +134,11 @@ class MusicEmbedManager {
     async createNewMusicEmbed(player, track, member, interaction) {
         const hadLyricsBeforeSend = Boolean(player.hasLyrics && player.hasLyrics());
         const hadSyncedBeforeSend = Boolean(player.currentLyrics?.parsed);
-        const components = await this.buildNowPlayingComponents(player, track, member.guild.id);
         const buttons = await this.createControlButtons(player);
+        const components = await this.buildNowPlayingComponents(player, track, member.guild.id, buttons);
         const payload = {
             flags: MessageFlags.IsComponentsV2,
-            components: [...components, ...buttons]
+            components
         };
 
         let message;
@@ -202,9 +205,9 @@ class MusicEmbedManager {
             await interaction.react('✅').catch(() => { });
             return { success: true, message: 'Added to queue', isNewEmbed: false, reacted: true };
         } else if (interaction && typeof interaction.reply === 'function') {
-            infoMessage = await interaction.reply({ content: messageText || '✅ Added to queue', allowedMentions: { repliedUser: false } });
+            infoMessage = await interaction.reply({ content: messageText || `${this.icon('check')} Added to queue`, allowedMentions: { repliedUser: false } });
         } else {
-            infoMessage = await player.textChannel.send({ content: messageText || '✅ Added to queue' });
+            infoMessage = await player.textChannel.send({ content: messageText || `${this.icon('check')} Added to queue` });
         }
 
         if (infoMessage) {
@@ -216,110 +219,156 @@ class MusicEmbedManager {
         return { success: true, message: 'Added to queue', isNewEmbed: false };
     }
 
+    icon(key) {
+        return EmojiManager.get(this.client, key);
+    }
+
+    formatIcons(text) {
+        return EmojiManager.formatText(this.client, text);
+    }
+
+    formatDuration(seconds) {
+        const total = Math.floor(Number(seconds) || 0);
+        if (total <= 0) return null;
+        const h = Math.floor(total / 3600);
+        const m = Math.floor((total % 3600) / 60);
+        const s = total % 60;
+        if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+        return `${m}:${String(s).padStart(2, '0')}`;
+    }
+
+    getAccentColor(player, track, isPlaybackEnded) {
+        if (isPlaybackEnded) return 0x23A55A; // Emerald green
+        if (player.paused) return 0xF0B232;   // Warm amber
+        const platformColors = {
+            youtube: 0xFF0033,
+            spotify: 0x1DB954,
+            soundcloud: 0xFF5500,
+        };
+        if (track?.platform && platformColors[track.platform]) {
+            return platformColors[track.platform];
+        }
+        return parseInt((config.bot.embedColor || '#5865F2').replace('#', ''), 16);
+    }
+
     /**
-     * بناء Components V2 للـ Now Playing
+     * بناء Components V2 احترافي ومتكامل للـ Now Playing (كل العناصر والأزرار داخل Container موحد)
      */
-    async buildNowPlayingComponents(player, track, guildId) {
+    async buildNowPlayingComponents(player, track, guildId, actionRows = []) {
         const requester = track.requestedBy ? track.requestedBy.user || track.requestedBy : null;
         const platformEmoji = this.getPlatformEmoji(track.platform);
         const platformName = track.platform
             ? track.platform.charAt(0).toUpperCase() + track.platform.slice(1)
             : 'Unknown';
 
-        const statusIcon = player.paused ? '⏸️' : '▶️';
-        const loopIcon = player.loop === 'track' ? '🔂' : player.loop === 'queue' ? '🔁' : '➡️';
-        const volumeBar = this.createVolumeBar(player.volume);
+        const loopIcon = player.loop === 'track'
+            ? this.icon('loop_track')
+            : player.loop === 'queue'
+                ? this.icon('loop_queue')
+                : this.icon('loop_off');
+        const loopText = player.loop
+            ? (typeof player.loop === 'string' ? player.loop.charAt(0).toUpperCase() + player.loop.slice(1) : 'On')
+            : 'Off';
 
+        const volumeBar = this.createVolumeBar(player.volume);
+        const durationStr = this.formatDuration(track.duration);
         const isPlaybackEnded = !player.currentTrack;
 
-        // ─── Header: Now Playing or Playback Ended ───
+        // ─── Status Badge ───
+        const statusKey = player.paused
+            ? 'commands.nowplaying.status_paused'
+            : (isPlaybackEnded ? 'commands.nowplaying.status_stopped' : 'commands.nowplaying.status_playing');
+        let statusText = this.formatIcons(await LanguageManager.getTranslation(guildId, statusKey));
+        if (player.pauseReasons?.has('mute')) statusText += ` ${this.icon('mute')}`;
+        else if (player.pauseReasons?.has('alone')) statusText += ` ${this.icon('hourglass')}`;
+
+        // ─── Header Bar ───
         const titleKey = isPlaybackEnded ? 'musicplayer.queue_completed' : 'commands.nowplaying.title';
-        const headerTitle = await LanguageManager.getTranslation(guildId, titleKey) || (isPlaybackEnded ? '✅ Queue Completed' : '🎵 Now Playing');
+        const rawHeaderTitle = await LanguageManager.getTranslation(guildId, titleKey)
+            || (isPlaybackEnded ? `${this.icon('check')} Queue Completed` : `${this.icon('music')} Now Playing`);
+        const headerTitle = this.formatIcons(rawHeaderTitle);
         const headerText = new TextDisplayBuilder()
-            .setContent(`**${headerTitle}**`);
+            .setContent(`**${headerTitle}**  ·  ${statusText}`);
 
         const sep1 = new SeparatorBuilder()
             .setSpacing(SeparatorSpacingSize.Small)
             .setDivider(true);
 
-        // ─── Section: Thumbnail + Track Info ───
+        // ─── Hero Section: Track Info + Aligned Square Thumbnail ───
         const thumbnail = new ThumbnailBuilder()
             .setURL(track.thumbnail || 'https://i.imgur.com/placeholder.png');
 
-        const truncTitle = track.title.length > 55
-            ? track.title.substring(0, 52) + '...'
+        const truncTitle = track.title.length > 52
+            ? track.title.substring(0, 49) + '...'
             : track.title;
+
+        const metaParts = [
+            `${this.icon('user')} ${requester ? `${requester}` : '`Unknown`'}`,
+        ];
+        if (durationStr) metaParts.push(`\`${durationStr}\``);
+        metaParts.push(`${loopIcon} **${loopText}**`);
 
         const trackInfoText = new TextDisplayBuilder()
             .setContent(
                 `### [${truncTitle}](${track.url})\n` +
-                `${platformEmoji}  **${platformName}**  ·  👤 **${track.artist || 'Unknown'}**`
+                `${platformEmoji} **${platformName}**  ·  ${this.icon('user')} **${track.artist || 'Unknown'}**\n` +
+                `-# ${metaParts.join('  ·  ')}`
             );
 
         const trackSection = new SectionBuilder()
             .addTextDisplayComponents(trackInfoText)
             .setThumbnailAccessory(thumbnail);
 
-        // ─── Separator ───
         const sep2 = new SeparatorBuilder()
             .setSpacing(SeparatorSpacingSize.Small)
             .setDivider(true);
 
-        // ─── Stats Row ───
-        const statusKey = player.paused
-            ? 'commands.nowplaying.status_paused'
-            : (isPlaybackEnded ? 'commands.nowplaying.status_stopped' : 'commands.nowplaying.status_playing');
-        let statusText = await LanguageManager.getTranslation(guildId, statusKey);
-        if (player.pauseReasons?.has('mute')) statusText += ' 🔇';
-        else if (player.pauseReasons?.has('alone')) statusText += ' ⏳';
-
-        const statsText = new TextDisplayBuilder()
-            .setContent(
-                `-# ${statusText}  ·  ${loopIcon}  Loop: **${player.loop ? (typeof player.loop === 'string' ? player.loop.charAt(0).toUpperCase() + player.loop.slice(1) : 'On') : 'Off'}**  ·  🔊  ${volumeBar}  **${player.volume}%**`
-            );
-
-        // ─── Separator ───
-        const sep3 = new SeparatorBuilder()
-            .setSpacing(SeparatorSpacingSize.Small)
-            .setDivider(true);
-
-        // ─── Requester + Next Track ───
-        let nextLine = `🔜  **Up Next:** \`Nothing in queue\``;
+        // ─── Audio Bar + Up Next ───
+        const volIcon = player.volume === 0 ? this.icon('mute') : this.icon('volume');
+        let nextLine = `${this.icon('upnext')} **Up Next:** \`Nothing in queue\``;
         if (player.queue.length > 0) {
             const next = player.queue[0];
-            const nextTitle = next.title.length > 45
-                ? next.title.substring(0, 42) + '...'
+            const nextTitle = next.title.length > 42
+                ? next.title.substring(0, 39) + '...'
                 : next.title;
-            nextLine = `🔜  **Up Next:** [${nextTitle}](${next.url})`;
+            nextLine = `${this.icon('upnext')} **Up Next:** [${nextTitle}](${next.url})`;
         }
 
-        const footerText = new TextDisplayBuilder()
+        const statsAndQueueText = new TextDisplayBuilder()
             .setContent(
-                `-# 👤  Requested by ${requester ? `**${requester}**` : '`Unknown`'}  ·  📋  Queue: **${player.queue.length}** track${player.queue.length !== 1 ? 's' : ''}\n` +
+                `-# ${volIcon}  ${volumeBar}  **${player.volume}%**  ·  ${this.icon('queue')} **${player.queue.length}** track${player.queue.length !== 1 ? 's' : ''}\n` +
                 `-# ${nextLine}`
             );
 
-        // ─── Container ───
+        // ─── Unified Components V2 Container ───
         const container = new ContainerBuilder()
-            .setAccentColor(parseInt((config.bot.embedColor || '#2B2D31').replace('#', ''), 16))
+            .setAccentColor(this.getAccentColor(player, track, isPlaybackEnded))
             .addTextDisplayComponents(headerText)
             .addSeparatorComponents(sep1)
             .addSectionComponents(trackSection)
             .addSeparatorComponents(sep2)
-            .addTextDisplayComponents(statsText)
-            .addSeparatorComponents(sep3)
-            .addTextDisplayComponents(footerText);
+            .addTextDisplayComponents(statsAndQueueText);
+
+        if (Array.isArray(actionRows) && actionRows.length > 0) {
+            const sep3 = new SeparatorBuilder()
+                .setSpacing(SeparatorSpacingSize.Small)
+                .setDivider(true);
+            container
+                .addSeparatorComponents(sep3)
+                .addActionRowComponents(...actionRows);
+        }
 
         return [container];
     }
 
     /**
-     * Volume bar بسيط
+     * Volume bar احترافي أنيق
      */
     createVolumeBar(volume) {
-        const filled = Math.round(volume / 10);
+        const clamped = Math.max(0, Math.min(100, Number(volume) || 0));
+        const filled = Math.round(clamped / 10);
         const empty = 10 - filled;
-        return '█'.repeat(filled) + '░'.repeat(empty);
+        return '▰'.repeat(filled) + '▱'.repeat(empty);
     }
 
     /**
@@ -328,11 +377,11 @@ class MusicEmbedManager {
     async updateNowPlayingEmbed(player) {
         if (!player.nowPlayingMessage || !player.currentTrack) return;
         try {
-            const components = await this.buildNowPlayingComponents(player, player.currentTrack, player.guild.id);
             const buttons = await this.createControlButtons(player);
+            const components = await this.buildNowPlayingComponents(player, player.currentTrack, player.guild.id, buttons);
             await player.nowPlayingMessage.edit({
                 flags: MessageFlags.IsComponentsV2,
-                components: [...components, ...buttons]
+                components
             });
         } catch (error) {
             console.log('⚠️ Error updating now playing embed:', error?.message || error);
@@ -345,6 +394,8 @@ class MusicEmbedManager {
             player.currentTrack = player.queue.shift();
             await player.play();
             await this.updateNowPlayingEmbed(player);
+            // Keep the next 2 tracks warm in the background
+            this.sequentialPreload(player, player.queue, 2).catch(() => {});
         } else {
             await this.handlePlaybackEnd(player);
         }
@@ -358,10 +409,10 @@ class MusicEmbedManager {
                 // If we still have a track reference (or fallback to lastPlayedTrack), update with the design preserved
                 const displayTrack = player.currentTrack || player.lastPlayedTrack;
                 if (displayTrack) {
-                    const components = await this.buildNowPlayingComponents(player, displayTrack, player.guild.id);
+                    const components = await this.buildNowPlayingComponents(player, displayTrack, player.guild.id, disabledButtons);
                     await player.nowPlayingMessage.edit({
                         flags: MessageFlags.IsComponentsV2,
-                        components: [...components, ...disabledButtons]
+                        components
                     });
                 } else {
                     // Fallback: just disable the buttons
@@ -379,7 +430,7 @@ class MusicEmbedManager {
     }
 
     /**
-     * Array Button
+     * Compact 3-Row Control Deck (never wraps awkwardly on desktop or mobile)
      */
     async createControlButtons(player, disabled = false) {
         const guildId = player.guild.id;
@@ -388,153 +439,143 @@ class MusicEmbedManager {
 
         const t = (key) => LanguageManager.getTranslation(guildId, key);
 
-        const pauseLabel = player.paused ? await t('buttons.resume') : await t('buttons.pause');
-
-        // ─── Row 1: Playback Controls ───
+        // ─── Row 1: Primary Transport Controls (5 crisp icon-only buttons) ───
         const row1 = new ActionRowBuilder().addComponents(
             new ButtonBuilder()
                 .setCustomId(`music_seek_back:${requesterId}:${sessionId}`)
-                .setEmoji('⏪')
+                .setEmoji(this.icon('seek_back'))
                 .setStyle(ButtonStyle.Secondary)
                 .setDisabled(disabled),
 
             new ButtonBuilder()
                 .setCustomId(`music_pause:${requesterId}:${sessionId}`)
-                .setLabel(pauseLabel)
-                .setEmoji(player.paused ? '▶️' : '⏸️')
-                .setStyle(player.paused ? ButtonStyle.Success : ButtonStyle.Secondary)
+                .setEmoji(player.paused ? this.icon('play') : this.icon('pause'))
+                .setStyle(player.paused ? ButtonStyle.Success : ButtonStyle.Primary)
                 .setDisabled(disabled),
 
             new ButtonBuilder()
                 .setCustomId(`music_seek_forward:${requesterId}:${sessionId}`)
-                .setEmoji('⏩')
+                .setEmoji(this.icon('seek_forward'))
                 .setStyle(ButtonStyle.Secondary)
                 .setDisabled(disabled),
 
             new ButtonBuilder()
                 .setCustomId(`music_skip:${requesterId}:${sessionId}`)
-                .setLabel(await t('buttons.skip'))
-                .setEmoji('⏭️')
+                .setEmoji(this.icon('skip'))
                 .setStyle(ButtonStyle.Secondary)
                 .setDisabled(disabled || player.queue.length === 0),
 
             new ButtonBuilder()
                 .setCustomId(`music_stop:${requesterId}:${sessionId}`)
-                .setLabel(await t('buttons.stop'))
-                .setEmoji('⏹️')
+                .setEmoji(this.icon('stop'))
                 .setStyle(ButtonStyle.Danger)
                 .setDisabled(disabled)
         );
 
-        // ─── Row 2: Settings ───
-        let loopLabel, loopEmoji, loopStyle;
+        // ─── Row 2: Playback Modes & Quick Info (5 compact buttons on 1 row) ───
+        let loopEmoji, loopStyle;
         if (player.loop === 'track') {
-            loopLabel = await t('buttons.loop_track');
-            loopEmoji = '🔂';
+            loopEmoji = this.icon('loop_track');
             loopStyle = ButtonStyle.Success;
         } else if (player.loop === 'queue') {
-            loopLabel = await t('buttons.loop_queue');
-            loopEmoji = '🔁';
+            loopEmoji = this.icon('loop_queue');
             loopStyle = ButtonStyle.Success;
         } else {
-            loopLabel = await t('buttons.loop_off');
-            loopEmoji = '➡️';
+            loopEmoji = this.icon('loop_off');
             loopStyle = ButtonStyle.Secondary;
         }
 
         const row2 = new ActionRowBuilder().addComponents(
             new ButtonBuilder()
                 .setCustomId(`music_volume:${requesterId}:${sessionId}`)
-                .setLabel(await t('buttons.volume'))
-                .setEmoji('🔊')
+                .setLabel(`${player.volume}%`)
+                .setEmoji(player.volume === 0 ? this.icon('mute') : this.icon('volume'))
                 .setStyle(ButtonStyle.Secondary)
                 .setDisabled(disabled),
 
             new ButtonBuilder()
                 .setCustomId(`music_loop:${requesterId}:${sessionId}`)
-                .setLabel(loopLabel)
                 .setEmoji(loopEmoji)
                 .setStyle(loopStyle)
                 .setDisabled(disabled),
 
             new ButtonBuilder()
                 .setCustomId(`music_shuffle:${requesterId}:${sessionId}`)
-                .setLabel(await t('buttons.shuffle'))
-                .setEmoji('🔀')
+                .setEmoji(this.icon('shuffle'))
                 .setStyle(player.shuffle ? ButtonStyle.Success : ButtonStyle.Secondary)
                 .setDisabled(disabled),
 
             new ButtonBuilder()
-                .setCustomId(`music_queue:${requesterId}:${sessionId}`)
-                .setLabel(await t('buttons.queue'))
-                .setEmoji('📋')
-                .setStyle(ButtonStyle.Primary)
+                .setCustomId(`music_autoplay:${requesterId}:${sessionId}`)
+                .setEmoji(this.icon('autoplay'))
+                .setStyle(player.autoplay ? ButtonStyle.Success : ButtonStyle.Secondary)
                 .setDisabled(disabled),
 
             new ButtonBuilder()
-                .setCustomId(`music_autoplay:${requesterId}:${sessionId}`)
-                .setEmoji('🎲')
-                .setStyle(player.autoplay ? ButtonStyle.Success : ButtonStyle.Secondary)
+                .setCustomId(`music_queue:${requesterId}:${sessionId}`)
+                .setLabel(`${player.queue.length}`)
+                .setEmoji(this.icon('queue'))
+                .setStyle(player.queue.length > 0 ? ButtonStyle.Primary : ButtonStyle.Secondary)
                 .setDisabled(disabled)
         );
 
-        // ─── Row 3: Extras (Lyrics) ───
+        // ─── Row 3: Lyrics & Library Actions (4 sleek buttons on 1 row) ───
+        const lyricsLabel = (await t('buttons.lyrics')) || 'Lyrics';
+        const liveLabel = (await t('buttons.live_lyrics')) || 'Live';
+        const shortLiveLabel = liveLabel.length > 10 ? 'Live' : liveLabel;
+
         const row3 = new ActionRowBuilder().addComponents(
             new ButtonBuilder()
                 .setCustomId(`music_lyrics:${requesterId}:${sessionId}`)
-                .setLabel(await t('buttons.lyrics') || 'Lyrics')
-                .setEmoji('🎤')
+                .setLabel(lyricsLabel)
+                .setEmoji(this.icon('lyrics'))
                 .setStyle(ButtonStyle.Secondary)
                 .setDisabled(disabled || !player.hasLyrics()),
 
             new ButtonBuilder()
                 .setCustomId(`music_live_lyrics:${requesterId}:${sessionId}`)
-                .setLabel(await t('buttons.live_lyrics') || 'Live Lyrics')
-                .setEmoji('🎞️')
+                .setLabel(shortLiveLabel)
+                .setEmoji(this.icon('live_lyrics'))
                 .setStyle(ButtonStyle.Secondary)
-                .setDisabled(disabled || !player.currentLyrics?.parsed)
-        );
+                .setDisabled(disabled || !player.currentLyrics?.parsed),
 
-        // ─── Row 4: User Actions (Like, Add to Playlist) ───
-        const row4 = new ActionRowBuilder().addComponents(
             new ButtonBuilder()
                 .setCustomId(`music_like:${requesterId}:${sessionId}`)
-                .setLabel(await t('buttons.like') || 'Like')
-                .setEmoji('❤️')
+                .setEmoji(this.icon('like'))
                 .setStyle(ButtonStyle.Secondary)
                 .setDisabled(disabled),
 
             new ButtonBuilder()
                 .setCustomId(`music_add_playlist:${requesterId}:${sessionId}`)
-                .setLabel(await t('buttons.add_playlist') || 'Add to Playlist')
-                .setEmoji('➕')
+                .setLabel('Playlist')
+                .setEmoji(this.icon('add'))
                 .setStyle(ButtonStyle.Secondary)
                 .setDisabled(disabled)
         );
 
-        return [row1, row2, row3, row4];
+        return [row1, row2, row3];
     }
 
     async createQueueAdditionMessage(tracks, guildId, isPlaylist) {
         if (isPlaylist) {
-            return await LanguageManager.getTranslation(guildId, 'musicmanager.playlist_added_to_queue', {
+            return this.formatIcons(await LanguageManager.getTranslation(guildId, 'musicmanager.playlist_added_to_queue', {
                 count: tracks.length
-            });
+            }));
         }
         const track = tracks[0];
-        return await LanguageManager.getTranslation(guildId, 'musicmanager.track_added_to_queue', {
+        return this.formatIcons(await LanguageManager.getTranslation(guildId, 'musicmanager.track_added_to_queue', {
             title: track?.title || 'Unknown Track'
-        });
+        }));
     }
 
     getPlatformEmoji(platform) {
         const emojis = {
-            youtube: '🔴',
-            spotify: '🟢',
-            soundcloud: '🟠',
-            direct: '🔗'
+            youtube: this.icon('youtube'),
+            spotify: this.icon('spotify'),
+            soundcloud: this.icon('soundcloud'),
+            direct: this.icon('link')
         };
-        return emojis[platform] || '🎵';
+        return emojis[platform] || this.icon('music');
     }
 }
 

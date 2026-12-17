@@ -16,6 +16,7 @@ const fs = require("fs");
 const chalk = require("chalk");
 const { joinVoiceChannel, VoiceConnectionStatus } = require("@discordjs/voice");
 const MusicEmbedManager = require("./src/MusicEmbedManager");
+const EmojiManager = require("./src/EmojiManager");
 
 // Shared module-level caches so 18+ bots don't duplicate disk I/O or command Maps in RAM
 let cachedEventHandlers = null;
@@ -355,6 +356,7 @@ module.exports = async function runSingleBot(botRow) {
   client.prefixCommands = commands;
   client.aliases = aliases;
   client.players = new Collection();
+  client.emojiManager = new EmojiManager(client);
   client.musicEmbedManager = new MusicEmbedManager(client);
 
   // Attach shared event handlers
@@ -499,6 +501,9 @@ module.exports = async function runSingleBot(botRow) {
     } catch (e) {
       console.log(chalk.yellow("⚠ Unable to set activity:"), e.message);
     }
+
+    // Sync custom Application Emojis before restoring sessions so embeds use them immediately
+    await client.emojiManager.sync();
 
     // Add restore function to client for shard manager to call
     await client.restoreSessions();

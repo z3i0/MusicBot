@@ -17,6 +17,7 @@ const {
 const config = require('../../config.js');
 const YouTube = require('../../src/YouTube.js');
 const LanguageManager = require('../../src/LanguageManager');
+const EmojiManager = require('../../src/EmojiManager');
 const chalk = require('chalk');
 
 module.exports = {
@@ -159,7 +160,7 @@ module.exports = {
                     .setLabel(`${i + 1}. ${r.title || unknownTitle}`.substring(0, 100))
                     .setDescription(`${r.artist || unknownChannel} • ${duration}`.substring(0, 100))
                     .setValue(i.toString())
-                    .setEmoji('🎵')
+                    .setEmoji(EmojiManager.get(client, 'music'))
             );
         }
 
@@ -170,7 +171,7 @@ module.exports = {
             .setCustomId('search_cancel')
             .setLabel(cancelButtonLabel)
             .setStyle(ButtonStyle.Danger)
-            .setEmoji('❌');
+            .setEmoji(EmojiManager.get(client, 'cancel'));
 
         const rowButtons = new ActionRowBuilder().addComponents(cancelButton);
 

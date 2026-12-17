@@ -17,6 +17,7 @@ const {
 const config = require("../config.js");
 const LanguageManager = require("../src/LanguageManager.js");
 const MusicPlayer = require("../src/MusicPlayer.js");
+const EmojiManager = require("../src/EmojiManager.js");
 const { Playlist, PlaylistItem } = require("../models");
 
 module.exports = {
@@ -1255,7 +1256,7 @@ module.exports = {
         new ButtonBuilder()
           .setCustomId("help_refresh")
           .setLabel(t.buttonRefresh)
-          .setEmoji("🔄")
+          .setEmoji(EmojiManager.get(interaction.client, "refresh"))
           .setStyle(ButtonStyle.Secondary)
       );
 
@@ -1836,7 +1837,7 @@ module.exports = {
             new StringSelectMenuOptionBuilder()
               .setLabel(p.name)
               .setValue(String(p.id))
-              .setEmoji("📋")
+              .setEmoji(EmojiManager.get(interaction.client, "queue"))
           )
         );
 
